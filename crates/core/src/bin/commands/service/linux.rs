@@ -997,12 +997,13 @@ pub(super) fn home_dir_for_user(username: &str) -> std::path::PathBuf {
 }
 
 /// Resolve whether to use system or user mode.
-/// If `--system` is passed, use system mode. Otherwise auto-detect based on
-/// which service file exists, defaulting to user mode.
+/// If `--system` is passed, use system mode. On a runit host the service is
+/// always system-wide (#5125). Otherwise auto-detect based on which service
+/// file exists, defaulting to user mode.
 #[cfg(target_os = "linux")]
 pub(crate) fn use_system_mode(system_flag: bool) -> bool {
     // Auto-detect: if only system service exists, use system mode
-    system_flag || (has_system_service() && !has_user_service())
+    system_flag || runit_host().is_some() || (has_system_service() && !has_user_service())
 }
 
 /// Run a systemctl command, using --user or not based on system mode.
@@ -2113,6 +2114,14 @@ fn resolve_system_service_username(unit_path: &Path, sudo_user: Option<&str>) ->
 /// that user's `freenet://` handler without touching `/root`.
 #[cfg(target_os = "linux")]
 pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::PathBuf)> {
+    // A runit service names its account in its `run` script (#5125).
+    if let Some(user) = runit_host().and_then(|layout| super::runit::service_user(&layout)) {
+        if validate_service_username(&user).is_ok() {
+            if let Some(account) = lookup_passwd_entry(&user) {
+                return Some(account);
+            }
+        }
+    }
     let sudo_user = std::env::var("SUDO_USER").ok();
     let username =
         resolve_system_service_username(Path::new(SYSTEM_SERVICE_PATH), sudo_user.as_deref())?;
@@ -2123,16 +2132,9 @@ pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::Path
 pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> Result<()> {
     // Decided before removal: afterwards the unit file is gone, so neither
     // auto-detection nor reading `User=` from the system unit would work.
-    // A runit service is always system-wide, and its `run` script names the
-    // account.
-    let runit = runit_host();
-    let user_mode = runit.is_none() && !use_system_mode(system);
+    let user_mode = !use_system_mode(system);
     let system_account = if user_mode {
         None
-    } else if let Some(layout) = &runit {
-        super::runit::service_user(layout)
-            .and_then(|u| lookup_passwd_entry(&u))
-            .or_else(system_service_user_account)
     } else {
         system_service_user_account()
     };
@@ -2147,8 +2149,7 @@ pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> R
     }
 
     if super::purge::should_purge(purge, keep_data)? {
-        let system_mode = runit.is_some() || use_system_mode(system);
-        super::purge::purge_data_dirs(system_mode)?;
+        super::purge::purge_data_dirs(!user_mode)?;
         println!("All Freenet data, config, and logs removed.");
     }
 

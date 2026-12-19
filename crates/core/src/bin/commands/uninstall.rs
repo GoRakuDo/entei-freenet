@@ -50,7 +50,10 @@ impl UninstallCommand {
         // Step 2: Determine whether to purge data
         let do_purge = super::service::should_purge(self.purge, self.keep_data)?;
         if do_purge {
-            super::service::purge_data(self.system)?;
+            // The resolved mode, not the flag: on a runit host, or with only a
+            // system unit installed, `sudo freenet uninstall --purge` must purge
+            // the service user's data, not root's (#5125).
+            super::service::purge_data(system_mode)?;
             println!("All Freenet data, config, and logs removed.");
         }
 
