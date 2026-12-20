@@ -27,9 +27,18 @@ fn main() {
     // NOTE: a build script's own `cfg(target_os = ...)` is the HOST OS, so a
     // Windows host cross-compiling for Android would try to run winres. Gate
     // on the real target OS instead.
+    //
+    // ONLY when this crate is the primary package (i.e. building the
+    // `freenet` binary itself). As a *library dependency* of another Windows
+    // executable, `res.compile()` also emits `cargo:rustc-link-lib` for its
+    // `resource.lib`, so the host binary links TWO copies of a VERSION
+    // resource — its own and ours — and `link.exe` fails with
+    // `CVTRES: fatal error CVT1100: duplicate resource. type:VERSION`. The
+    // node's icon and manifest are meaningless inside a host app anyway.
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let is_primary_package = std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some();
     #[cfg(target_os = "windows")]
-    if target_os == "windows" {
+    if target_os == "windows" && is_primary_package {
         let mut res = winres::WindowsResource::new();
         res.set_manifest_file("freenet.manifest");
         res.set_icon("src/bin/commands/assets/freenet.ico");
