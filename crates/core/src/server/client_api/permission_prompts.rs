@@ -118,6 +118,7 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use crate::client_events::websocket::{
     UserTokenDecision, decide_user_token, derive_user_context, host_header_ip_in_cidrs,
     is_allowed_host, is_host_acceptable, is_localhost_origin, is_loopback_source,
+    is_tauri_app_origin,
 };
 use crate::contract::delegate_capabilities::{AppIdentity, Grant, capability_description};
 use crate::contract::user_input::{
@@ -1188,6 +1189,14 @@ fn is_caller_trusted(
 ///    A reverse proxy in front of the node must therefore pass the
 ///    browser's `Host` through unchanged. When the `AllowedHosts`
 ///    extension is missing, branch 3 is inactive.
+/// 4. **Desktop-app origin** — the Origin is the web origin a Tauri app serves
+///    its own UI from (`http://tauri.localhost`, `tauri://localhost`, …; see
+///    [`is_tauri_app_origin`]). The node runs INSIDE that app on Windows and
+///    Android (an embedded node, not a page the user navigated to), so this is
+///    the app talking to itself. Without this branch every packaged build got a
+///    403 on its own client-API socket, because the app origin is not a
+///    loopback origin. It is not a remote-reachability widening: the origin is
+///    only served by an in-process WebView, and the listener stays loopback.
 ///
 /// `pub(crate)` so the live-import endpoint (`hosted_import`) reuses the EXACT
 /// same origin-trust decision as the permission-prompt CSRF guard — one source
@@ -1205,6 +1214,9 @@ pub(crate) fn is_origin_trusted(
         return false;
     }
     if is_localhost_origin(origin) {
+        return true;
+    }
+    if is_tauri_app_origin(origin) {
         return true;
     }
     // Always call `host_header_ip_in_cidrs` — even when no CIDR is
@@ -3583,6 +3595,35 @@ mod tests {
             None,
             None,
         ));
+    }
+
+    /// Regression: the packaged Tauri desktop build serves its UI from
+    /// `http://tauri.localhost`, so its own client-API WebSocket was rejected
+    /// with 403 by every branch above (that origin is neither loopback nor an
+    /// allowed Host). The embedded node must trust the app that hosts it.
+    #[test]
+    fn test_is_origin_trusted_accepts_tauri_app_origin() {
+        let headers = HeaderMap::new();
+        for origin in [
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+        ] {
+            assert!(
+                is_origin_trusted(&headers, origin, None, None),
+                "{origin} must be trusted"
+            );
+        }
+        // The trusted branch must not become a suffix match.
+        assert!(!is_origin_trusted(
+            &headers,
+            "http://tauri.localhost.evil.com",
+            None,
+            None,
+        ));
+        // `Origin: null` stays refused even though a Tauri sandboxed iframe can
+        // present it.
+        assert!(!is_origin_trusted(&headers, "null", None, None));
     }
 
     /// HTTPS loopback is also accepted (the localhost-only path no longer

@@ -437,6 +437,11 @@ use crate::wasm_runtime::UserSecretContext;
 /// Also reused by the permission-prompt endpoints
 /// (`crates/core/src/server/client_api/permission_prompts.rs`) so the HTTP and
 /// WS layers agree on what counts as a loopback Origin.
+///
+/// This is the LOOPBACK check only. A desktop app that embeds this node
+/// in-process dials it from a non-`localhost` web origin; that case is
+/// [`is_tauri_app_origin`], deliberately a separate predicate so the meaning of
+/// "localhost" stays literal here.
 pub(crate) fn is_localhost_origin(origin: &str) -> bool {
     let prefixes = [
         "http://localhost:",
@@ -459,6 +464,40 @@ pub(crate) fn is_localhost_origin(origin: &str) -> bool {
         "https://127.0.0.1",
         "http://[::1]",
         "https://[::1]",
+    ];
+    prefixes.iter().any(|p| origin.starts_with(p)) || exact.contains(&origin)
+}
+
+/// Returns `true` if `origin` is the web origin of a Tauri desktop application
+/// that embeds this node in its own process.
+///
+/// A Tauri v2 app serves its UI from a custom protocol, and on Windows and
+/// Linux that origin is `http://tauri.localhost` (macOS/iOS use
+/// `tauri://localhost`). The app then opens the node's WebSocket with that
+/// `Origin`, which is neither `localhost` nor `127.0.0.1`, so every
+/// loopback/Host/CIDR branch of [`is_origin_trusted`] rejects it and the socket
+/// gets a 403 — the packaged Entei build could not reach its own embedded node.
+///
+/// Why trusting it is safe: `tauri.localhost` is not a name the operating
+/// system resolves. Tauri's WebView2/WKWebView layer answers that scheme
+/// in-process, so the only party that can serve a page at this origin is a Tauri
+/// app on this machine — exactly the class of process that could already open a
+/// raw socket to `127.0.0.1` without a browser. Nothing about the check widens
+/// remote access: the node still only listens on loopback/private addresses, and
+/// an attacker would have to control how `tauri.localhost` resolves on this host
+/// to exploit it, at which point they are a local process with more direct
+/// options. Matching is exact (plus the explicit `tauri://` scheme form and an
+/// optional port) so `http://tauri.localhost.evil.com` is still refused.
+pub(crate) fn is_tauri_app_origin(origin: &str) -> bool {
+    let prefixes = [
+        "http://tauri.localhost:",
+        "https://tauri.localhost:",
+        "tauri://localhost:",
+    ];
+    let exact = [
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "tauri://localhost",
     ];
     prefixes.iter().any(|p| origin.starts_with(p)) || exact.contains(&origin)
 }
@@ -5101,6 +5140,31 @@ mod tests {
         // Reject empty/garbage
         assert!(!is_localhost_origin(""));
         assert!(!is_localhost_origin("localhost"));
+
+        // A Tauri app origin is NOT a loopback origin: the two predicates stay
+        // separate so nothing else starts treating it as localhost.
+        assert!(!is_localhost_origin("http://tauri.localhost"));
+    }
+
+    /// Regression for the packaged desktop build: a Tauri app serves its UI from
+    /// `http://tauri.localhost`, which no loopback branch accepts, so the node
+    /// answered its own client's WebSocket upgrade with 403.
+    #[test]
+    fn test_is_tauri_app_origin() {
+        assert!(is_tauri_app_origin("http://tauri.localhost"));
+        assert!(is_tauri_app_origin("https://tauri.localhost"));
+        assert!(is_tauri_app_origin("tauri://localhost"));
+        assert!(is_tauri_app_origin("http://tauri.localhost:1420"));
+
+        // Suffix/spoof traps must stay refused: the hostname is followed by the
+        // end of the string, `:` or nothing else in these forms.
+        assert!(!is_tauri_app_origin("http://tauri.localhost.evil.com"));
+        assert!(!is_tauri_app_origin(
+            "http://evil.com/http://tauri.localhost"
+        ));
+        assert!(!is_tauri_app_origin("http://tauri.localhostx"));
+        assert!(!is_tauri_app_origin(""));
+        assert!(!is_tauri_app_origin("null"));
     }
 
     #[test]

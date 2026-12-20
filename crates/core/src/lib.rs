@@ -129,6 +129,81 @@ pub mod local_node {
     pub use contract::Executor;
     pub use contract::OperationMode;
     pub use node::NodeConfig;
+
+    /// PUT a raw contract (WASM bytes + empty parameters) into a local-mode
+    /// executor with `initial_state`, returning the executor's reason on failure.
+    ///
+    /// For an embedding application that owns the node in its own process and
+    /// must host one fixed contract from the first request it serves. Doing the
+    /// PUT here — on the executor, before the client API starts — means the
+    /// contract is already hosted when the app's own UI dials it, with no
+    /// race and no second client implementation to maintain.
+    ///
+    /// Re-PUTting an already-hosted contract is SAFE and is the intended way to
+    /// call this on every start: `perform_contract_put` merges the supplied
+    /// state into the stored one through the contract's own `update_state`, so a
+    /// grow-set contract (like Entei's timeline) ignores an `[]` that adds
+    /// nothing instead of clearing what is already there.
+    ///
+    /// Errors are returned as the executor's own message rather than being
+    /// logged here: the caller has the app's log/journal sink and is the only
+    /// one who can present them where a user or developer will see them.
+    pub async fn put_contract(
+        executor: &mut Executor,
+        wasm: Vec<u8>,
+        initial_state: Vec<u8>,
+    ) -> Result<freenet_stdlib::prelude::ContractKey, String> {
+        use freenet_stdlib::client_api::ContractRequest;
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+            WrappedState,
+        };
+        let code = ContractCode::from(wasm);
+        let container = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+            std::sync::Arc::new(code),
+            Parameters::from(Vec::new()),
+        )));
+        let key = container.key();
+        let request = ContractRequest::Put {
+            contract: container,
+            state: WrappedState::new(initial_state),
+            related_contracts: Default::default(),
+            subscribe: false,
+            blocking_subscribe: false,
+        };
+        executor
+            .contract_requests(request, crate::client_events::ClientId::FIRST, None)
+            .await
+            .map(|_| key)
+            .map_err(|error| format!("{error}"))
+    }
+
+    /// Whether this executor already holds a state for the contract instance
+    /// whose base58 id is `instance_id` (the string a client pins).
+    ///
+    /// A GET against an unhosted instance is the node's own "not here" answer,
+    /// so this agrees with what a client sees rather than with a separate store
+    /// lookup. `Ok(false)` is "not hosted", not an error; a malformed id is
+    /// reported as `Err` so the caller can distinguish a typo from a cold node.
+    pub async fn contract_is_hosted(
+        executor: &mut Executor,
+        instance_id: &str,
+    ) -> Result<bool, String> {
+        use freenet_stdlib::client_api::ContractRequest;
+        use freenet_stdlib::prelude::ContractInstanceId;
+
+        let id: ContractInstanceId = instance_id.parse().map_err(|error| format!("{error}"))?;
+        let request = ContractRequest::Get {
+            key: id,
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        };
+        Ok(executor
+            .contract_requests(request, crate::client_events::ClientId::FIRST, None)
+            .await
+            .is_ok())
+    }
 }
 
 /// Exports for the dev tool.
