@@ -24,8 +24,12 @@ fn main() {
     // as a build-dependency on Windows hosts (cfg(windows) in Cargo.toml).
     // Since we build Windows binaries natively on windows-latest CI runners
     // (not cross-compiled from Linux), this is correct.
+    // NOTE: a build script's own `cfg(target_os = ...)` is the HOST OS, so a
+    // Windows host cross-compiling for Android would try to run winres. Gate
+    // on the real target OS instead.
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     #[cfg(target_os = "windows")]
-    {
+    if target_os == "windows" {
         let mut res = winres::WindowsResource::new();
         res.set_manifest_file("freenet.manifest");
         res.set_icon("src/bin/commands/assets/freenet.ico");
