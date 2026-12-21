@@ -153,6 +153,27 @@ pub mod local_node {
         wasm: Vec<u8>,
         initial_state: Vec<u8>,
     ) -> Result<freenet_stdlib::prelude::ContractKey, String> {
+        put_contract_with_params(executor, wasm, Vec::new(), initial_state).await
+    }
+
+    /// Same as [`put_contract`], but for a contract instance whose parameters
+    /// are NOT empty.
+    ///
+    /// `parameters` are part of the instance id
+    /// (`base58(BLAKE3(code_hash ‖ parameters))`), so a per-user contract — one
+    /// instance per identity, addressed by the owner's 32-byte id — cannot be
+    /// hosted by [`put_contract`]: that function pins `Parameters::from(Vec::new())`
+    /// and would create a DIFFERENT, empty-parameter instance that no client
+    /// dials.
+    ///
+    /// Everything else (the returned key, the error string, the re-PUT
+    /// behaviour) is identical to [`put_contract`].
+    pub async fn put_contract_with_params(
+        executor: &mut Executor,
+        wasm: Vec<u8>,
+        parameters: Vec<u8>,
+        initial_state: Vec<u8>,
+    ) -> Result<freenet_stdlib::prelude::ContractKey, String> {
         use freenet_stdlib::client_api::ContractRequest;
         use freenet_stdlib::prelude::{
             ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
@@ -161,7 +182,7 @@ pub mod local_node {
         let code = ContractCode::from(wasm);
         let container = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
             std::sync::Arc::new(code),
-            Parameters::from(Vec::new()),
+            Parameters::from(parameters),
         )));
         let key = container.key();
         let request = ContractRequest::Put {
@@ -203,6 +224,72 @@ pub mod local_node {
             .contract_requests(request, crate::client_events::ClientId::FIRST, None)
             .await
             .is_ok())
+    }
+
+    /// Read the state this executor stores for `instance_id`.
+    ///
+    /// The counterpart of [`contract_is_hosted`]: same GET, but the bytes are
+    /// returned instead of discarded. Empty bytes mean "hosted, never published
+    /// to". Errors (unhosted instance, malformed id, executor failure) are the
+    /// executor's own message.
+    pub async fn get_contract_state(
+        executor: &mut Executor,
+        instance_id: &str,
+    ) -> Result<Vec<u8>, String> {
+        use freenet_stdlib::client_api::{ContractRequest, ContractResponse, HostResponse};
+        use freenet_stdlib::prelude::ContractInstanceId;
+
+        let id: ContractInstanceId = instance_id.parse().map_err(|error| format!("{error}"))?;
+        let request = ContractRequest::Get {
+            key: id,
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        };
+        let response = executor
+            .contract_requests(request, crate::client_events::ClientId::FIRST, None)
+            .await
+            .map_err(|error| format!("{error}"))?;
+        match response {
+            HostResponse::ContractResponse(ContractResponse::GetResponse { state, .. }) => {
+                Ok(state.as_ref().to_vec())
+            }
+            other => Err(format!("unexpected get response: {other:?}")),
+        }
+    }
+
+    /// Send one update delta to a contract this executor hosts.
+    ///
+    /// The key is rebuilt from the contract's own WASM + parameters (an instance
+    /// id alone carries no code hash), which is also what makes this usable for a
+    /// per-identity instance whose parameters are not empty. `Err` carries the
+    /// executor's reason, which is how a rejected delta (an invalid signature, a
+    /// replayed version) is reported to the caller.
+    pub async fn update_contract(
+        executor: &mut Executor,
+        wasm: Vec<u8>,
+        parameters: Vec<u8>,
+        delta: Vec<u8>,
+    ) -> Result<(), String> {
+        use freenet_stdlib::client_api::ContractRequest;
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, StateDelta,
+            UpdateData, WrappedContract,
+        };
+        let code = ContractCode::from(wasm);
+        let container = ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+            std::sync::Arc::new(code),
+            Parameters::from(parameters),
+        )));
+        let request = ContractRequest::Update {
+            key: container.key(),
+            data: UpdateData::Delta(StateDelta::from(delta)),
+        };
+        executor
+            .contract_requests(request, crate::client_events::ClientId::FIRST, None)
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("{error}"))
     }
 }
 
