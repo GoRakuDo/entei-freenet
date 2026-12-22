@@ -2,6 +2,7 @@ use std::{path::PathBuf, sync::Arc, time::SystemTime};
 
 use chrono::{DateTime, Utc};
 use either::Either;
+#[allow(unused_imports)] // prelude macros are only used under some feature cfgs
 use freenet_stdlib::prelude::*;
 use futures::{FutureExt, future::BoxFuture};
 use serde::{Deserialize, Serialize};
