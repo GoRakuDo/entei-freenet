@@ -433,6 +433,19 @@ pub(in crate::transport::quic) async fn pair_with(
     a_cap: Option<u64>,
     settings: QuicSettings,
 ) -> Pair {
+    pair_with_each(network, a_addr, b_addr, a_cap, settings.clone(), settings).await
+}
+
+/// [`pair_with`] with separate `QuicSettings` for `a` and `b` (e.g. a client
+/// that holds a join-gate credential against a server that has no gate).
+pub(in crate::transport::quic) async fn pair_with_each(
+    network: &str,
+    a_addr: SocketAddr,
+    b_addr: SocketAddr,
+    a_cap: Option<u64>,
+    a_settings: QuicSettings,
+    b_settings: QuicSettings,
+) -> Pair {
     let time = VirtualTime::new();
     register_network_time_source(network, time.clone());
     register_address_network(a_addr, network);
@@ -472,9 +485,9 @@ pub(in crate::transport::quic) async fn pair_with(
     let b_socket = bind(b_addr, None, b_muted.clone(), Arc::default()).await;
     let a_keys = TransportKeypair::new();
     let b_keys = TransportKeypair::new();
-    let a = QuicEndpoint::bind(a_socket.clone(), a_addr, time.clone(), &settings, &a_keys)
+    let a = QuicEndpoint::bind(a_socket.clone(), a_addr, time.clone(), &a_settings, &a_keys)
         .expect("endpoint a");
-    let b = QuicEndpoint::bind(b_socket.clone(), b_addr, time.clone(), &settings, &b_keys)
+    let b = QuicEndpoint::bind(b_socket.clone(), b_addr, time.clone(), &b_settings, &b_keys)
         .expect("endpoint b");
     let pumps = vec![pump(a_socket.clone()), pump(b_socket.clone())];
     Pair {

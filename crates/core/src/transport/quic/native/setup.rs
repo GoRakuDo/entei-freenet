@@ -294,6 +294,13 @@ pub(in crate::transport) async fn connect_native<T: TimeSource>(
     // finished inside the window still gets `MIN_GATE_ACCEPT_WINDOW` to read
     // it, while the race's window timer keeps cutting a silent peer at the
     // window's end.
+    //
+    // Note: a client with no credential (`presented_proof == false`) returns
+    // `Ok` here without awaiting anything, so a gated server's refusal is
+    // only observed afterwards as a `JOIN_REFUSED` close on the connection
+    // (UDP has the same known limitation, see
+    // `docs/FREENET_SOCIAL_TIMELINE.md` §11.4). Entei always sets a
+    // credential, so this affects only a misconfigured client.
     if presented_proof {
         let left = (end + MIN_GATE_ACCEPT_WINDOW)
             .saturating_sub(clock.now())
@@ -750,7 +757,8 @@ mod tests {
     use crate::transport::metrics::QuicCloseCode;
     use crate::transport::quic::native::punch::{INITIALS_PER_DIAL, PUNCH_BUDGET_BYTES};
     use crate::transport::quic::tests::{
-        Pair, bounded, drive, other_hello_version, pair, pair_with, settings_with_hello,
+        Pair, bounded, drive, other_hello_version, pair, pair_with, pair_with_each,
+        settings_with_hello,
     };
 
     const SEED: u64 = 0x0059_40A4_B002;
@@ -1711,20 +1719,47 @@ mod tests {
         Result<NativeConnection, NativeSetupError>,
         Option<quinn::ConnectionError>,
     ) {
+        let (client, server, client_close, _) =
+            native_peer_setup_with_gate_each(network, settings.clone(), settings);
+        (client, server, client_close)
+    }
+
+    /// [`native_peer_setup_with_gate`] with separate `QuicSettings` for the
+    /// client (`a`) and the server (`b`), also returning the virtual time the
+    /// setup took.
+    fn native_peer_setup_with_gate_each(
+        network: &'static str,
+        a_settings: crate::transport::quic::QuicSettings,
+        b_settings: crate::transport::quic::QuicSettings,
+    ) -> (
+        Result<NativeConnection, NativeSetupError>,
+        Result<NativeConnection, NativeSetupError>,
+        Option<quinn::ConnectionError>,
+        Duration,
+    ) {
         let out = Arc::new(std::sync::Mutex::new(None));
         let slot = out.clone();
         bounded(move || async move {
             let _seed = GlobalRng::seed_guard(SEED);
             let net = crate::transport::test_net::subnet();
-            let pair = pair_with(network, net.addr(1), net.addr(2), None, settings).await;
+            let pair = pair_with_each(
+                network,
+                net.addr(1),
+                net.addr(2),
+                None,
+                a_settings,
+                b_settings,
+            )
+            .await;
             let waiters = Arc::new(NativeWaiters::default());
             let (a, b, clock) = (pair.a.clone(), pair.b.clone(), pair.time.clone());
             let (a_addr, b_addr) = (pair.a_addr, pair.b_addr);
             let (a_key, b_key) = (pair.a_keys.public().clone(), pair.b_keys.public().clone());
             let w = waiters.clone();
-            let (client, server) = drive(&pair.time, LIMIT, async move {
+            let ((client, server), elapsed) = drive(&pair.time, LIMIT, async move {
                 let router = route(&b, &w);
-                let deadline = clock.now() + Duration::from_secs(60);
+                let started = clock.now();
+                let deadline = started + Duration::from_secs(60);
                 let budgets = (PunchBudget::default(), PunchBudget::default());
                 let both = tokio::join!(
                     connect_native(
@@ -1745,10 +1780,12 @@ mod tests {
                         deadline
                     ),
                 );
+                let elapsed = clock.now() - started;
                 router.abort();
-                both
+                (both, elapsed)
             })
             .await;
+            let (client, server) = (client, server);
             // A client that finished its Hello exchange before a refusal
             // reached it: observe the close the server sent, if one comes
             // within a second of virtual time (inside `drive`, so the
@@ -1766,7 +1803,7 @@ mod tests {
                 }
                 Err(_) => None,
             };
-            *slot.lock().unwrap() = Some((client, server, client_close));
+            *slot.lock().unwrap() = Some((client, server, client_close, elapsed));
         });
         out.lock().unwrap().take().expect("the setup ran")
     }
@@ -1868,5 +1905,31 @@ mod tests {
         let (client, server, _) = native_peer_setup_with_gate("native-peer-gate-unset", settings);
         client.expect("the client's setup");
         server.expect("the server's setup");
+    }
+
+    /// Asymmetric setup: the client holds a credential but the server has no
+    /// gate. The server still sends the gate-accept byte because the peer
+    /// presented a proof (`peer_proved` in `finish`), so both sides complete
+    /// and the client does not wait out `MIN_GATE_ACCEPT_WINDOW`.
+    #[test]
+    fn a_native_peer_setup_with_a_credentialed_client_and_no_server_gate_completes() {
+        use crate::transport::quic::tests::{join_gate_credential, settings_with_join_gate};
+        let client_settings =
+            settings_with_join_gate(None, Some(join_gate_credential(1, [0x5A; 32])));
+        let server_settings = settings_with_join_gate(None, None);
+        let (client, server, client_close, elapsed) = native_peer_setup_with_gate_each(
+            "native-peer-gate-client-only",
+            client_settings,
+            server_settings,
+        );
+        let client = client.expect("the client's setup");
+        let server = server.expect("the server's setup");
+        assert!(client.connection.closer().is_open());
+        assert!(server.connection.closer().is_open());
+        assert!(client_close.is_none(), "an admitted connection stays open");
+        assert!(
+            elapsed < MIN_GATE_ACCEPT_WINDOW,
+            "the client must not wait out the gate-accept window: {elapsed:?}"
+        );
     }
 }

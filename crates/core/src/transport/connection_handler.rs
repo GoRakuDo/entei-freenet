@@ -4556,7 +4556,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                     }
 
                     tracing::info!(peer_addr = %remote_addr, "Starting NAT traversal");
-                    let (ongoing_connection, packets_sender, nat_observation) = self.traverse_nat(remote_addr, remote_public_key.clone(), origin);
+                    let (ongoing_connection, packets_sender, nat_observation) = self.traverse_nat(remote_addr, remote_public_key.clone());
 
                     if !self.connections.start_nat_traversal(remote_addr, packets_sender, open_connection) {
                         // Rejected AFTER the `has_nat_traversal` guard above: a
@@ -5127,7 +5127,6 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         &mut self,
         remote_addr: SocketAddr,
         remote_public_key: TransportPublicKey,
-        _origin: NatAttemptOrigin,
     ) -> (
         TraverseNatFuture<S, T>,
         mpsc::Sender<PacketData<UnknownEncryption>>,
@@ -6354,16 +6353,6 @@ const ASYM_INTRO_SYM_KEY_LEN: usize = 16;
 /// `PROTOC_VERSION` (8 bytes) followed by the 16-byte symmetric key.
 const ASYM_INTRO_MIN_LEN: usize = PROTOC_VERSION.len() + ASYM_INTRO_SYM_KEY_LEN;
 
-/// Split a decrypted asymmetric intro payload into the protocol-version
-/// prefix and the symmetric-key bytes, bounds-checking the length first.
-///
-/// Asymmetric encryption to our public key does NOT authenticate the
-/// sender — the key is public, so any peer can encrypt an arbitrarily
-/// short payload to us. Slicing such a payload directly (`data[..8]` /
-/// `data[8..24]`) would panic with an index-out-of-bounds, crashing the
-/// node: a remote, unauthenticated denial of service (#4406). Returning
-/// `None` here lets the caller drop the packet silently per the transport
-/// decryption-failure rule.
 /// Verify a UDP completion packet's join-gate proof against `gate`, the
 /// session transcript and this node's static public key. A packet that is not
 /// a `JoinGateProof` message (a plain ack, or anything else) counts as a
@@ -6388,6 +6377,16 @@ fn verify_udp_join_gate(
     gate.verify(proof, transcript, local_public)
 }
 
+/// Split a decrypted asymmetric intro payload into the protocol-version
+/// prefix and the symmetric-key bytes, bounds-checking the length first.
+///
+/// Asymmetric encryption to our public key does NOT authenticate the
+/// sender — the key is public, so any peer can encrypt an arbitrarily
+/// short payload to us. Slicing such a payload directly (`data[..8]` /
+/// `data[8..24]`) would panic with an index-out-of-bounds, crashing the
+/// node: a remote, unauthenticated denial of service (#4406). Returning
+/// `None` here lets the caller drop the packet silently per the transport
+/// decryption-failure rule.
 fn split_asym_intro_payload(data: &[u8]) -> Option<([u8; 8], [u8; ASYM_INTRO_SYM_KEY_LEN])> {
     if data.len() < ASYM_INTRO_MIN_LEN {
         return None;
