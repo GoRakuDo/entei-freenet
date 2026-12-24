@@ -9746,3 +9746,153 @@ fn a_quic_join_gate_proof_does_not_replay_across_sessions() {
         "a proof captured from another session must not replay"
     );
 }
+
+/// A proof captured from one admitted session and replayed verbatim in a
+/// later session's Hello TLV is refused by the gateway with `JOIN_REFUSED`:
+/// the transcript binds each proof to the connection it was made for.
+#[test]
+fn a_quic_join_gate_refuses_a_proof_replayed_from_an_earlier_session() {
+    use crate::transport::join_gate as gate;
+    use crate::transport::metrics::GatewayAdmission;
+    use crate::transport::quic::error::close_code;
+    use super::native::punch::PunchBudget;
+    use super::native::setup::{NativePeer, join_native};
+    use super::upgrade::driver::establish_gateway_join;
+
+    // Session 1: an honest join, from which the proof for that session's
+    // transcript is captured.
+    let captured = Arc::new(Mutex::new(None));
+    let slot = captured.clone();
+    bounded(move || async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let settings = settings_with_join_gate(
+            Some(join_gate_enabled(&[(4, GATE_KEY)])),
+            Some(join_gate_credential(4, GATE_KEY)),
+        );
+        let pair =
+            pair_with("quic-gate-replay-1", net.addr(1), net.addr(2), None, settings).await;
+        let (joiner, gateway, gateway_addr) = (pair.a.clone(), pair.b.clone(), pair.b_addr);
+        let gateway_key = pair.b_keys.public().clone();
+        let join_key = gateway_key.clone();
+        assert!(enable_admission(&gateway, pair.time.clone()));
+        let time = pair.time.clone();
+        let (joined, admitted) = drive(&pair.time, Duration::from_secs(60), async move {
+            let client = async {
+                let budget = PunchBudget::default();
+                let peer = NativePeer {
+                    addr: gateway_addr,
+                    key: &join_key,
+                    is_gateway: false,
+                };
+                let deadline = time.now() + Duration::from_secs(20);
+                join_native(&joiner, &budget, peer, 0, &time, deadline).await
+            };
+            let server = async {
+                match gateway.accept_attempt().await {
+                    Some(super::EndpointAttempt::Joiner(joiner)) => {
+                        establish_gateway_join(joiner, &time).await
+                    }
+                    Some(super::EndpointAttempt::Allowed(_)) | None => {
+                        panic!("an admitted joiner")
+                    }
+                }
+            };
+            tokio::join!(client, server)
+        })
+        .await;
+        let joined = joined.expect("the honest join");
+        admitted.expect("the gateway admits it");
+        let transcript =
+            gate::quic_transcript(joined.connection.inner()).expect("the session's exporter value");
+        let proof = join_gate_credential(4, GATE_KEY).proof(&transcript, gateway_key.as_bytes());
+        *slot.lock().unwrap() = Some(proof);
+    });
+    let replayed_proof = captured
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the first session captured its proof");
+
+    // Session 2: a fresh connection whose Hello carries the old proof.
+    let outcome = Arc::new(Mutex::new(None));
+    let slot = outcome.clone();
+    bounded(move || async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let settings =
+            settings_with_join_gate(Some(join_gate_enabled(&[(4, GATE_KEY)])), None);
+        let pair =
+            pair_with("quic-gate-replay-2", net.addr(1), net.addr(2), None, settings).await;
+        let (client, gateway, gateway_addr) = (pair.a.clone(), pair.b.clone(), pair.b_addr);
+        let gateway_key = pair.b_keys.public().clone();
+        assert!(enable_admission(&gateway, pair.time.clone()));
+        let time = pair.time.clone();
+        let (client_seen, admitted) = drive(&pair.time, Duration::from_secs(60), async move {
+            let client = async {
+                let connection = client
+                    .dial_native_for_test(gateway_addr, &gateway_key)
+                    .await
+                    .map_err(|error| format!("dial: {error}"))?;
+                let own = super::native::setup::own_hello(
+                    gateway_addr,
+                    0,
+                    crate::transport::connection_handler::native_version::OWN,
+                );
+                let encoded = replayed_proof.encode();
+                let tlvs: [(u8, &[u8]); 1] = [(gate::GATE_TLV_TYPE, &encoded)];
+                super::native::exchange::exchange_with_tlvs(
+                    &connection,
+                    &own,
+                    &tlvs,
+                    true,
+                    &time,
+                    Duration::from_secs(20),
+                    false,
+                )
+                .await
+                .map_err(|error| format!("exchange: {error:?}"))?;
+                for _ in 0..50 {
+                    if let Some(reason) = connection.inner().close_reason() {
+                        return match reason {
+                            quinn::ConnectionError::ApplicationClosed(close) => {
+                                let code = close.error_code.into_inner();
+                                if code == u64::from(close_code::JOIN_REFUSED) {
+                                    Ok(code)
+                                } else {
+                                    Err(format!("closed with {code}, not JOIN_REFUSED"))
+                                }
+                            }
+                            other => Err(format!("closed with {other:?}, not JOIN_REFUSED")),
+                        };
+                    }
+                    time.sleep(Duration::from_millis(100)).await;
+                }
+                Err("the gateway never closed the replayed join".to_string())
+            };
+            let server = async {
+                match gateway.accept_attempt().await {
+                    Some(super::EndpointAttempt::Joiner(joiner)) => {
+                        establish_gateway_join(joiner, &time).await
+                    }
+                    Some(super::EndpointAttempt::Allowed(_)) | None => {
+                        panic!("an admitted joiner")
+                    }
+                }
+            };
+            tokio::join!(client, server)
+        })
+        .await;
+        *slot.lock().unwrap() = Some((client_seen, admitted));
+    });
+    let (client_seen, admitted) = outcome.lock().unwrap().take().expect("the replay ran");
+    assert!(
+        client_seen.is_ok(),
+        "the joiner must see JOIN_REFUSED, got {client_seen:?}"
+    );
+    assert_eq!(
+        admitted.err(),
+        Some(GatewayAdmission::JoinRefused),
+        "the gateway refuses the replayed proof and hands nothing to the node"
+    );
+}

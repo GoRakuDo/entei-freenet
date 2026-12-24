@@ -482,6 +482,12 @@ fn overlap_at(start: Duration, end: Duration) -> Duration {
         .max(start + OVERLAP_MIN_DELAY)
 }
 
+/// The least time the join-gate accept byte is given, even when the setup
+/// window is already spent: the gateway sends it right after its own Hello
+/// exchange, so a joiner whose exchange finished at the window's very end
+/// still needs one round trip to read it.
+const MIN_GATE_ACCEPT_WINDOW: Duration = Duration::from_millis(500);
+
 /// The Hello exchange on a new connection, within what is left of the window.
 ///
 /// `join_gate` is `Some` for a join to a gateway ([`join_native`]): the
@@ -532,7 +538,9 @@ async fn finish<T: TimeSource>(
     // gated gateway learns the refusal here, as `JOIN_REFUSED`, instead of
     // handing a connection that is about to close up the stack.
     if join_gate.is_some() {
-        let left = end.saturating_sub(clock.now());
+        let left = end
+            .saturating_sub(clock.now())
+            .max(MIN_GATE_ACCEPT_WINDOW);
         await_gate_accept(&connection, peer.is_gateway, clock, left).await?;
     }
     Ok(NativeConnection {

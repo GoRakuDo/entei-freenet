@@ -4270,7 +4270,7 @@ impl Config {
     }
 }
 
-#[derive(clap::Parser, Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(clap::Parser, Default, Clone, Serialize, Deserialize)]
 pub struct NetworkArgs {
     /// Address to bind to for the network event listener, default is :: (dual-stack)
     #[arg(
@@ -4629,6 +4629,55 @@ pub struct NetworkArgs {
     pub quic_ignore_crash_breaker: Option<bool>,
 }
 
+/// Manual `Debug`: the join-gate fields hold passphrase keys, which must never
+/// reach a log line through `{:?}` (the rest of the fields are printed as a
+/// derived `Debug` would).
+impl std::fmt::Debug for NetworkArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkArgs")
+            .field("address", &self.address)
+            .field("network_port", &self.network_port)
+            .field("public_address", &self.public_address)
+            .field("public_port", &self.public_port)
+            .field("is_gateway", &self.is_gateway)
+            .field("skip_load_from_network", &self.skip_load_from_network)
+            .field("gateways", &self.gateways)
+            .field("gateway", &self.gateway)
+            .field("location", &self.location)
+            .field("ignore_protocol_checking", &self.ignore_protocol_checking)
+            .field("bandwidth_limit", &self.bandwidth_limit)
+            .field("total_bandwidth_limit", &self.total_bandwidth_limit)
+            .field(
+                "min_bandwidth_per_connection",
+                &self.min_bandwidth_per_connection,
+            )
+            .field("blocked_addresses", &self.blocked_addresses)
+            .field(
+                "event_loop_channel_capacity",
+                &self.event_loop_channel_capacity,
+            )
+            .field("transient_budget", &self.transient_budget)
+            .field("transient_ttl_secs", &self.transient_ttl_secs)
+            .field("min_connections", &self.min_connections)
+            .field("max_connections", &self.max_connections)
+            .field("streaming_threshold", &self.streaming_threshold)
+            .field("ledbat_min_ssthresh", &self.ledbat_min_ssthresh)
+            .field("congestion_control", &self.congestion_control)
+            .field("bbr_startup_rate", &self.bbr_startup_rate)
+            .field("transport_quic", &self.transport_quic)
+            .field("quic_max_paths", &self.quic_max_paths)
+            .field("quic_data_percent", &self.quic_data_percent)
+            .field("quic_floor_gate_percent", &self.quic_floor_gate_percent)
+            .field("join_gate", &self.join_gate.as_ref().map(|_| "<redacted>"))
+            .field(
+                "join_gate_credential",
+                &self.join_gate_credential.as_ref().map(|_| "<redacted>"),
+            )
+            .field("quic_ignore_crash_breaker", &self.quic_ignore_crash_breaker)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InlineGwConfig {
     /// Address of the gateway.
@@ -4773,7 +4822,7 @@ impl NetworkArgs {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct NetworkApiConfig {
     /// Address to listen to locally
     #[serde(default = "default_listening_address", rename = "network-address")]
@@ -5043,6 +5092,56 @@ pub struct NetworkApiConfig {
     /// installed, so [`Config::log_ignored_empty_gateways_file`] reports it.
     #[serde(skip)]
     pub ignored_empty_gateways_file: Option<PathBuf>,
+}
+
+/// Manual `Debug`: the join-gate fields hold passphrase keys, which must never
+/// reach a log line through `{:?}` (the rest of the fields are printed as a
+/// derived `Debug` would).
+impl std::fmt::Debug for NetworkApiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkApiConfig")
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("public_address", &self.public_address)
+            .field("public_port", &self.public_port)
+            .field("ignore_protocol_version", &self.ignore_protocol_version)
+            .field("bandwidth_limit", &self.bandwidth_limit)
+            .field("total_bandwidth_limit", &self.total_bandwidth_limit)
+            .field(
+                "min_bandwidth_per_connection",
+                &self.min_bandwidth_per_connection,
+            )
+            .field("blocked_addresses", &self.blocked_addresses)
+            .field(
+                "event_loop_channel_capacity",
+                &self.event_loop_channel_capacity,
+            )
+            .field("transient_budget", &self.transient_budget)
+            .field("transient_ttl_secs", &self.transient_ttl_secs)
+            .field("min_connections", &self.min_connections)
+            .field("max_connections", &self.max_connections)
+            .field("streaming_threshold", &self.streaming_threshold)
+            .field("ledbat_min_ssthresh", &self.ledbat_min_ssthresh)
+            .field("congestion_control", &self.congestion_control)
+            .field("bbr_startup_rate", &self.bbr_startup_rate)
+            .field("transport_quic", &self.transport_quic)
+            .field("quic_max_paths", &self.quic_max_paths)
+            .field("quic_data_percent", &self.quic_data_percent)
+            .field("quic_floor_gate_percent", &self.quic_floor_gate_percent)
+            .field("quic_ignore_crash_breaker", &self.quic_ignore_crash_breaker)
+            .field("join_gate", &self.join_gate.as_ref().map(|_| "<redacted>"))
+            .field(
+                "join_gate_credential",
+                &self.join_gate_credential.as_ref().map(|_| "<redacted>"),
+            )
+            .field("skip_load_from_network", &self.skip_load_from_network)
+            .field("dropped_persisted_loopback", &self.dropped_persisted_loopback)
+            .field(
+                "ignored_empty_gateways_file",
+                &self.ignored_empty_gateways_file,
+            )
+            .finish()
+    }
 }
 
 impl NetworkApiConfig {
@@ -22149,6 +22248,71 @@ shutdown-drain-secs = 30
         assert_eq!(
             table.get("total_bandwidth_limit"),
             Some(&toml::Value::Integer(25 * 1024 * 1024))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_join_gate_list_fails_closed_and_admits_nobody() {
+        use crate::transport::join_gate::{GateRefusal, JoinGateCredential};
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = clap_bare_args(temp.path()).build().await.unwrap();
+        cfg.network_api.join_gate = Some(vec!["not-a-gate".to_string()]);
+        let settings = cfg.network_api.join_gate_settings();
+        let gate = settings
+            .gateway
+            .expect("a configured gate stays configured even when malformed");
+        assert!(gate.is_enabled(), "a malformed list must fail closed");
+        assert!(!gate.allows_generation(1));
+        let proof = JoinGateCredential::parse(
+            "v1:q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=",
+        )
+        .expect("a valid credential")
+        .proof(&[0x11; 32], &[0x22; 32]);
+        assert_eq!(
+            gate.verify(Some(proof), &[0x11; 32], &[0x22; 32]),
+            Err(GateRefusal::UnknownGeneration(1))
+        );
+        assert_eq!(
+            gate.verify(None, &[0x11; 32], &[0x22; 32]),
+            Err(GateRefusal::MissingProof)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_join_gate_list_disables_the_gate() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = clap_bare_args(temp.path()).build().await.unwrap();
+        cfg.network_api.join_gate = Some(Vec::new());
+        assert!(
+            cfg.network_api.join_gate_settings().gateway.is_none(),
+            "an empty list must mean no gate"
+        );
+        cfg.network_api.join_gate = None;
+        assert!(cfg.network_api.join_gate_settings().gateway.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_join_gate_credential_is_never_serialized_to_toml() {
+        const KEY_B64: &str = "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=";
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = clap_bare_args(temp.path()).build().await.unwrap();
+        cfg.network_api.join_gate_credential = Some(format!("v3:{KEY_B64}"));
+        let toml = toml::to_string(&cfg).expect("Config serializes to TOML");
+        assert!(
+            !toml.contains("join-gate-credential"),
+            "the credential key must not be written: {toml}"
+        );
+        assert!(
+            !toml.contains(KEY_B64),
+            "the credential key bytes must not be written: {toml}"
+        );
+        assert!(
+            !format!("{cfg:?}").contains(KEY_B64),
+            "Debug must not leak the credential: {cfg:?}"
+        );
+        assert!(
+            format!("{cfg:?}").contains("<redacted>"),
+            "Debug marks the credential redacted"
         );
     }
 }

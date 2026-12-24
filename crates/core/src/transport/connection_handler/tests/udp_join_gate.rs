@@ -72,16 +72,22 @@ async fn a_join_gate_admits_an_allowed_generation_and_refuses_the_rest() {
 
     // An unknown generation, the right generation with the wrong key, and a
     // joiner holding no passphrase at all: the gateway refuses all three and
-    // nothing reaches its node. (The UDP joiner itself only learns the cut
-    // when its first packet goes unanswered, so its own connect result says
-    // nothing here.)
+    // nothing reaches its node. The UDP joiner's own handshake returns Ok
+    // before any refusal can reach it (there is no reply in this protocol
+    // after the completion packet), so the cut is only learned when its
+    // first data packet goes unanswered; the pair below pins that known
+    // limitation (`docs/FREENET_SOCIAL_TIMELINE.md` §11.4).
     for joiner in [
         joiner_with(Some((4, KEY))),
         joiner_with(Some((3, OTHER_KEY))),
         joiner_with(None),
     ] {
-        let (_, handed) = attempt(gated(), joiner).await;
+        let (joined, handed) = attempt(gated(), joiner).await;
         assert!(!handed, "a refused joiner is not handed to the gateway's node");
+        assert!(
+            joined,
+            "known limitation: the UDP joiner still reports a completed handshake"
+        );
     }
 
     // A gateway with no gate configured: everyone is admitted as before,

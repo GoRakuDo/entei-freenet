@@ -109,10 +109,20 @@ fn proof_tag(key: &[u8; KEY_LEN], transcript: &[u8; 32], gateway_key: &[u8]) -> 
 }
 
 /// The passphrase a joiner holds, for the gateway it is joining.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct JoinGateCredential {
     pub(crate) generation: u16,
     pub(crate) key: [u8; KEY_LEN],
+}
+
+/// Redacted: the key bytes must never reach a log line through `{:?}`.
+impl std::fmt::Debug for JoinGateCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinGateCredential")
+            .field("generation", &self.generation)
+            .field("key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl JoinGateCredential {
@@ -166,7 +176,7 @@ impl GateRefusal {
 }
 
 /// A gateway's join gate: the generations and passphrases it admits.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) enum JoinGate {
     /// No gate configured: every joiner is admitted, as before the gate.
     Disabled,
@@ -175,18 +185,46 @@ pub(crate) enum JoinGate {
     Enabled { entries: Vec<(u16, [u8; KEY_LEN])> },
 }
 
+/// Redacted: `entries` holds passphrase keys that must never be logged.
+impl std::fmt::Debug for JoinGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("JoinGate::Disabled"),
+            Self::Enabled { entries } => f
+                .debug_struct("JoinGate::Enabled")
+                .field(
+                    "generations",
+                    &entries
+                        .iter()
+                        .map(|(generation, _)| *generation)
+                        .collect::<Vec<u16>>(),
+                )
+                .field("keys", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
 impl JoinGate {
     /// Parse the `join-gate` array. `["v3:<b64>", "v2:<b64>"]`, first entry
-    /// current. An empty list is [`JoinGate::Disabled`]. A malformed entry is
-    /// an error naming it (the caller logs it and calls [`Self::fail_closed`]).
+    /// current. An empty list is [`JoinGate::Disabled`]. A malformed entry or
+    /// a repeated generation is an error naming the entry's position (never
+    /// its key bytes); the caller logs it and calls [`Self::fail_closed`], so
+    /// one bad entry closes the gate to everyone.
     pub(crate) fn from_entries(entries: &[String]) -> Result<Self, String> {
         if entries.is_empty() {
             return Ok(Self::Disabled);
         }
-        let mut parsed = Vec::with_capacity(entries.len());
-        for entry in entries {
+        let mut parsed: Vec<(u16, [u8; KEY_LEN])> = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
             let credential = JoinGateCredential::parse(entry)
-                .map_err(|error| format!("join-gate entry {entry:?}: {error}"))?;
+                .map_err(|error| format!("join-gate entry #{index}: {error}"))?;
+            if parsed.iter().any(|(generation, _)| *generation == credential.generation) {
+                return Err(format!(
+                    "join-gate entry #{index} repeats generation v{}",
+                    credential.generation
+                ));
+            }
             parsed.push((credential.generation, credential.key));
         }
         Ok(Self::Enabled { entries: parsed })
@@ -284,7 +322,7 @@ pub(crate) fn quic_transcript(connection: &quinn::Connection) -> Option<[u8; 32]
 
 /// The gate settings a node's transport carries: a gateway's allow list and
 /// a joiner's passphrase.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct GateSettings {
     /// The gateway-side gate (`None` or [`JoinGate::Disabled`]: open).
     pub(crate) gateway: Option<Arc<JoinGate>>,
@@ -292,14 +330,33 @@ pub(crate) struct GateSettings {
     pub(crate) credential: Option<Arc<JoinGateCredential>>,
 }
 
-/// Process-wide join-gate counters (tests read them; telemetry does not).
-static GATE_ACCEPTED_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Redacted through its fields: the key-bearing types carry no key in their
+/// own `Debug`.
+impl std::fmt::Debug for GateSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateSettings")
+            .field("gateway", &self.gateway)
+            .field("credential", &self.credential)
+            .finish()
+    }
+}
+
+/// How many refused joiners are logged at `info`; the rest drop to `debug`.
+/// A reachable gateway can be scanned continuously, so an unbounded `info`
+/// line per refused packet would be noise.
+pub(crate) const REFUSAL_INFO_LIMIT: u64 = 10;
+
+/// Process-wide count of refusals, used to rate-limit the refusal log.
 static GATE_REFUSED_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Count an accepted joiner. A non-zero `generation` is logged with the
-/// accept, which is how an operator sees which generation's clients remain.
+/// Whether the refusal numbered `seen` (0-based) is still logged at `info`.
+fn refusal_logged_at_info(seen: u64) -> bool {
+    seen < REFUSAL_INFO_LIMIT
+}
+
+/// Log an accepted joiner. `generation` is logged with the accept, which is
+/// how an operator sees which generation's clients remain.
 pub(crate) fn record_accepted(generation: u16, transport: &str) {
-    GATE_ACCEPTED_COUNT.fetch_add(1, Ordering::Relaxed);
     tracing::info!(
         generation,
         transport,
@@ -308,15 +365,25 @@ pub(crate) fn record_accepted(generation: u16, transport: &str) {
 }
 
 /// Count (and log, naming the generation when the proof named one) a refused
-/// joiner.
+/// joiner. Only the first [`REFUSAL_INFO_LIMIT`] refusals go out at `info`;
+/// later ones are logged at `debug`.
 pub(crate) fn record_refused(refusal: &GateRefusal, transport: &str) {
-    GATE_REFUSED_COUNT.fetch_add(1, Ordering::Relaxed);
-    tracing::info!(
-        generation = refusal.generation(),
-        reason = refusal.label(),
-        transport,
-        "Join gate refused a joiner"
-    );
+    let seen = GATE_REFUSED_COUNT.fetch_add(1, Ordering::Relaxed);
+    if refusal_logged_at_info(seen) {
+        tracing::info!(
+            generation = refusal.generation(),
+            reason = refusal.label(),
+            transport,
+            "Join gate refused a joiner"
+        );
+    } else {
+        tracing::debug!(
+            generation = refusal.generation(),
+            reason = refusal.label(),
+            transport,
+            "Join gate refused a joiner"
+        );
+    }
 }
 
 /// Parse `"vN:<base64 32-byte key>"`.
@@ -548,5 +615,70 @@ mod tests {
             gate.verify(Some(proof), &other, &GATEWAY_KEY),
             Err(GateRefusal::BadTag(1))
         );
+    }
+
+    #[test]
+    fn a_malformed_entry_names_its_position_and_never_the_entry_key() {
+        let key = "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=";
+        for bad in [
+            format!("vx:{key}"),
+            format!("v3:{key}!"),
+            "v3:q6s=".to_string(),
+            format!("v999999:{key}"),
+        ] {
+            let error = JoinGate::from_entries(&[bad]).unwrap_err();
+            assert!(error.contains("join-gate entry #0"), "{error:?}");
+            assert!(!error.contains(key), "the error leaks the key: {error:?}");
+            assert!(
+                !error.contains(&key[..8]),
+                "the error leaks key bytes: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_generation_is_refused() {
+        const KEY_B64: &str = "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=";
+        const OTHER_KEY_B64: &str = "zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0=";
+        let entry = format!("v3:{KEY_B64}");
+        let older = format!("v2:{OTHER_KEY_B64}");
+        let same_generation_other_key = format!("v3:{OTHER_KEY_B64}");
+        let error = JoinGate::from_entries(&[entry.clone(), same_generation_other_key])
+            .expect_err("a generation may only appear once");
+        assert!(error.contains("join-gate entry #1"), "{error:?}");
+        assert!(error.contains("repeats generation v3"), "{error:?}");
+        assert!(!error.contains(KEY_B64), "the error leaks a key: {error:?}");
+        assert!(!error.contains(OTHER_KEY_B64), "the error leaks a key: {error:?}");
+        // Distinct generations with distinct keys still parse.
+        assert!(JoinGate::from_entries(&[entry, older]).is_ok());
+    }
+
+    #[test]
+    fn debug_output_redacts_the_passphrase_keys() {
+        let credential = credential(3, KEY);
+        let gate = gate(&[(3, KEY)]);
+        let settings = GateSettings {
+            gateway: Some(Arc::new(gate.clone())),
+            credential: Some(Arc::new(credential.clone())),
+        };
+        for rendered in [
+            format!("{credential:?}"),
+            format!("{gate:?}"),
+            format!("{settings:?}"),
+        ] {
+            assert!(rendered.contains("<redacted>"), "{rendered}");
+            assert!(
+                !rendered.contains("171"),
+                "key bytes leaked into Debug: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_first_refusals_are_logged_at_info() {
+        assert!(refusal_logged_at_info(0));
+        assert!(refusal_logged_at_info(REFUSAL_INFO_LIMIT - 1));
+        assert!(!refusal_logged_at_info(REFUSAL_INFO_LIMIT));
+        assert!(!refusal_logged_at_info(u64::MAX));
     }
 }
