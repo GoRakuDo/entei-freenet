@@ -527,6 +527,12 @@ impl EndpointCore {
         &self.join_gate
     }
 
+    /// This node's transport public key: the key a peer's join-gate proof is
+    /// bound to when this node verifies it (`crate::transport::join_gate`).
+    pub(crate) fn local_public(&self) -> &TransportPublicKey {
+        &self.local_public
+    }
+
     /// The node's buffer budget, which sets each data path's windows.
     pub(crate) fn buffer_budget(&self) -> &Arc<budget::QuicBudget> {
         &self.buffer_budget

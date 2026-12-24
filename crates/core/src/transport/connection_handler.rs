@@ -4975,25 +4975,18 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                         // like any other authenticated inbound packet (#3999).
                         crate::transport::TRANSPORT_METRICS
                             .record_packet_received(remote_addr, packet.data().len() as u64);
-                        // The join gate (`entei-freenet` fork, design §11): a
-                        // gateway with a gate configured only completes the
-                        // handshake for a joiner whose completion packet
+                        // The join gate (`entei-freenet` fork, design §11): an
+                        // accepting node with a gate configured only completes
+                        // the handshake for a joiner whose completion packet
                         // carries a valid passphrase proof, bound to this
                         // session's transcript (both session keys and the
                         // advertised version). Refused joiners are cut here,
                         // before the connection is established; the refusal is
-                        // counted and logged with the generation.
+                        // counted and logged with the generation. Shared by the
+                        // gateway's inbound accepts and a node's restart accepts
+                        // (`accept_restarted_peer`).
                         if let Some(gate) = join_gate.as_deref().filter(|gate| gate.is_enabled()) {
                             use crate::transport::join_gate as gate_mod;
-                            let proof = SymmetricMessage::deser(decrypted.data())
-                                .ok()
-                                .and_then(|message| match message.payload {
-                                    crate::transport::symmetric_message::SymmetricMessagePayload::JoinGateProof {
-                                        generation,
-                                        tag,
-                                    } => Some(gate_mod::GateProof { generation, tag }),
-                                    _ => None,
-                                });
                             let joiner_key: [u8; 16] = outbound_key_bytes
                                 .try_into()
                                 .expect("checked to be 16 bytes above");
@@ -5002,16 +4995,17 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 &joiner_key,
                                 &inbound_key_bytes,
                             );
-                            match gate.verify(proof, &transcript, local_public.as_bytes()) {
+                            match verify_udp_join_gate(
+                                gate,
+                                decrypted.data(),
+                                &transcript,
+                                local_public.as_bytes(),
+                            ) {
                                 Ok(generation) => gate_mod::record_accepted(generation, "udp"),
                                 Err(refusal) => {
                                     gate_mod::record_refused(&refusal, "udp");
                                     return Err(TransportError::ConnectionEstablishmentFailure {
-                                        cause: format!(
-                                            "join refused ({})",
-                                            refusal.label()
-                                        )
-                                        .into(),
+                                        cause: format!("join refused ({})", refusal.label()).into(),
                                     });
                                 }
                             }
@@ -5133,7 +5127,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         &mut self,
         remote_addr: SocketAddr,
         remote_public_key: TransportPublicKey,
-        origin: NatAttemptOrigin,
+        _origin: NatAttemptOrigin,
     ) -> (
         TraverseNatFuture<S, T>,
         mpsc::Sender<PacketData<UnknownEncryption>>,
@@ -5163,6 +5157,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
             outbound_sym_key: &mut Option<Aes128Gcm>,
             state: &mut HandshakePhase,
             remote_protoc_version: &mut Option<(u8, u8, u16)>,
+            remote_intro: &mut Option<([u8; 8], [u8; 16])>,
             observation: &NatAttemptObservation,
         ) -> Result<(), ()> {
             if let Ok(decrypted_intro_packet) = packet.try_decrypt_asym(transport_secret_key) {
@@ -5213,6 +5208,9 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                 let outbound_key =
                     Aes128Gcm::new_from_slice(&outbound_key_bytes).expect("correct length");
                 *outbound_sym_key = Some(outbound_key);
+                // Both numbers the peer's join-gate proof is bound to, when
+                // this node is the one that has to verify it (design §11).
+                *remote_intro = Some((protoc_bytes, outbound_key_bytes));
                 // Got remote's key, now we can send ACK with our key
                 *state = HandshakePhase::RemoteInbound;
                 return Ok(());
@@ -5227,8 +5225,11 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
 
         let transport_secret_key = self.this_peer_keypair.secret.clone();
         // The join gate (`entei-freenet` fork, design §11): the passphrase
-        // this node presents when dialling its gateway.
+        // this node presents to its peer (a gateway or a plain node), and the
+        // gate it enforces on the peer's completion packet in its turn.
         let join_gate_credential = self.join_gate.credential.clone();
+        let join_gate = self.join_gate.gateway.clone();
+        let local_public = self.this_peer_keypair.public().clone();
         let bandwidth_limit = self.bandwidth_limit;
         let global_bandwidth = self.global_bandwidth.clone();
         let _ledbat_min_ssthresh = self.ledbat_min_ssthresh;
@@ -5264,6 +5265,9 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
             // on the hole-punch (RemoteInbound) path. Stays None on the
             // AckConnection (joiner->gateway) path, whose payload has no version.
             let mut remote_protoc_version: Option<(u8, u8, u16)> = None;
+            // The peer's intro fields its join-gate proof is bound to: its
+            // advertised version and the inbound key it sent (design §11).
+            let mut remote_intro: Option<([u8; 8], [u8; 16])> = None;
             let outbound_intro_packet = {
                 let mut data = [0u8; { 16 + PROTOC_VERSION.len() }];
                 data[..PROTOC_VERSION.len()].copy_from_slice(&advertised_version);
@@ -5343,6 +5347,34 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 "ack",
                             );
                             attempts += 1;
+                            // The join gate (`entei-freenet` fork, design §11):
+                            // a peer with a gate enabled only completes for a
+                            // proof packet, so this side presents its proof
+                            // too (bound to this session: own advertised
+                            // version, own inbound key, the peer's inbound key
+                            // from its intro).
+                            if let (Some(credential), Some((_, peer_inbound_key))) =
+                                (join_gate_credential.as_deref(), remote_intro)
+                            {
+                                let transcript = crate::transport::join_gate::udp_transcript(
+                                    &advertised_version,
+                                    &inbound_sym_key_bytes,
+                                    &peer_inbound_key,
+                                );
+                                let proof =
+                                    credential.proof(&transcript, remote_public_key.as_bytes());
+                                if let Ok(packet) = SymmetricMessage::join_gate_proof(
+                                    outbound_sym_key.as_ref().expect("should be set"),
+                                    proof,
+                                ) {
+                                    send_failures.record(
+                                        socket.send_to(packet.data(), remote_addr).await,
+                                        remote_addr,
+                                        "join gate proof",
+                                    );
+                                    attempts += 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -5466,41 +5498,32 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                                 "Sending back ack connection"
                                             );
                                             // The join gate (`entei-freenet`
-                                            // fork, design §11): a joiner
-                                            // dialling its gateway with a
-                                            // passphrase presents the proof in
-                                            // place of the plain
-                                            // handshake-completion ack. Its
+                                            // fork, design §11): this side
+                                            // presents the proof in place of
+                                            // the plain handshake-completion
+                                            // ack, whatever the peer is (a
+                                            // gateway or a plain node). Its
                                             // transcript binds both session
-                                            // keys and the version this joiner
+                                            // keys and the version this node
                                             // advertised.
-                                            let gate_proof = if origin
-                                                == NatAttemptOrigin::Gateway
-                                            {
-                                                join_gate_credential.as_deref().map(
-                                                    |credential| {
-                                                        let transcript =
-                                                            crate::transport::join_gate::udp_transcript(
-                                                                &advertised_version,
-                                                                &inbound_sym_key_bytes,
-                                                                &key,
-                                                            );
-                                                        credential.proof(
-                                                            &transcript,
-                                                            remote_public_key.as_bytes(),
-                                                        )
-                                                    },
-                                                )
-                                            } else {
-                                                None
-                                            };
+                                            let gate_proof =
+                                                join_gate_credential.as_deref().map(|credential| {
+                                                    let transcript =
+                                                        crate::transport::join_gate::udp_transcript(
+                                                            &advertised_version,
+                                                            &inbound_sym_key_bytes,
+                                                            &key,
+                                                        );
+                                                    credential.proof(
+                                                        &transcript,
+                                                        remote_public_key.as_bytes(),
+                                                    )
+                                                });
                                             let ack_packet = match gate_proof {
-                                                Some(proof) => {
-                                                    SymmetricMessage::join_gate_proof(
-                                                        &outbound_sym_key,
-                                                        proof,
-                                                    )?
-                                                }
+                                                Some(proof) => SymmetricMessage::join_gate_proof(
+                                                    &outbound_sym_key,
+                                                    proof,
+                                                )?,
                                                 None => SymmetricMessage::ack_ok(
                                                     &outbound_sym_key,
                                                     inbound_sym_key_bytes,
@@ -5665,6 +5688,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     &mut outbound_sym_key,
                                     &mut state,
                                     &mut remote_protoc_version,
+                                    &mut remote_intro,
                                     &obs,
                                 )
                                 .is_ok()
@@ -5700,9 +5724,8 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 // per packet), and the attempt goes back to
                                 // receiving without sending, so the next ack
                                 // keeps its normal pacing.
-                                if !completes_on_any_packet(this_addr)
-                                    && packet.try_decrypt_sym(&inbound_sym_key).is_err()
-                                {
+                                let decrypted = packet.try_decrypt_sym(&inbound_sym_key).ok();
+                                if !completes_on_any_packet(this_addr) && decrypted.is_none() {
                                     crate::transport::TRANSPORT_METRICS
                                         .record_handshake_unauthenticated_dropped(remote_addr);
                                     // `direction` is "outbound" for every log in
@@ -5717,6 +5740,69 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     );
                                     resume_receive = true;
                                     continue;
+                                }
+                                // The join gate (`entei-freenet` fork, design §11):
+                                // a node with a gate configured (not only a gateway)
+                                // only completes for a peer whose proof packet is
+                                // valid, bound to this session's transcript. The
+                                // transcript's inputs are the peer's intro fields
+                                // (`remote_intro`) and this node's own inbound key.
+                                // A packet without a proof (a plain ack from a peer
+                                // that is also in this arm) is ignored, not a
+                                // refusal: the peer's proof follows in its own
+                                // packet, and a peer that never sends one simply
+                                // never completes.
+                                if let Some(gate) =
+                                    join_gate.as_deref().filter(|gate| gate.is_enabled())
+                                {
+                                    use crate::transport::join_gate as gate_mod;
+                                    let has_proof = decrypted
+                                        .as_ref()
+                                        .and_then(|d| SymmetricMessage::deser(d.data()).ok())
+                                        .is_some_and(|message| {
+                                            matches!(
+                                                message.payload,
+                                                SymmetricMessagePayload::JoinGateProof { .. }
+                                            )
+                                        });
+                                    if !has_proof {
+                                        resume_receive = true;
+                                        continue;
+                                    }
+                                    let verdict = match (decrypted.as_ref(), remote_intro) {
+                                        (Some(decrypted), Some((protoc_bytes, peer_key))) => {
+                                            let transcript = gate_mod::udp_transcript(
+                                                &protoc_bytes,
+                                                &peer_key,
+                                                &inbound_sym_key_bytes,
+                                            );
+                                            verify_udp_join_gate(
+                                                gate,
+                                                decrypted.data(),
+                                                &transcript,
+                                                local_public.as_bytes(),
+                                            )
+                                        }
+                                        // No intro fields to bind the proof to: fail closed.
+                                        _ => Err(gate_mod::GateRefusal::MissingProof),
+                                    };
+                                    match verdict {
+                                        Ok(generation) => {
+                                            gate_mod::record_accepted(generation, "udp")
+                                        }
+                                        Err(refusal) => {
+                                            gate_mod::record_refused(&refusal, "udp");
+                                            return Err(
+                                                TransportError::ConnectionEstablishmentFailure {
+                                                    cause: format!(
+                                                        "join refused ({})",
+                                                        refusal.label()
+                                                    )
+                                                    .into(),
+                                                },
+                                            );
+                                        }
+                                    }
                                 }
                                 #[cfg(test)]
                                 record_remote_inbound_completion(this_addr, remote_addr);
@@ -6278,6 +6364,30 @@ const ASYM_INTRO_MIN_LEN: usize = PROTOC_VERSION.len() + ASYM_INTRO_SYM_KEY_LEN;
 /// node: a remote, unauthenticated denial of service (#4406). Returning
 /// `None` here lets the caller drop the packet silently per the transport
 /// decryption-failure rule.
+/// Verify a UDP completion packet's join-gate proof against `gate`, the
+/// session transcript and this node's static public key. A packet that is not
+/// a `JoinGateProof` message (a plain ack, or anything else) counts as a
+/// missing proof. Shared by the gateway/restart accept path
+/// (`gateway_connection`) and peer-inbound traversal (`traverse_nat`'s
+/// `RemoteInbound` arm).
+fn verify_udp_join_gate(
+    gate: &crate::transport::join_gate::JoinGate,
+    payload: &[u8],
+    transcript: &[u8; 32],
+    local_public: &[u8],
+) -> Result<u16, crate::transport::join_gate::GateRefusal> {
+    use crate::transport::join_gate as gate_mod;
+    let proof = SymmetricMessage::deser(payload)
+        .ok()
+        .and_then(|message| match message.payload {
+            SymmetricMessagePayload::JoinGateProof { generation, tag } => {
+                Some(gate_mod::GateProof { generation, tag })
+            }
+            _ => None,
+        });
+    gate.verify(proof, transcript, local_public)
+}
+
 fn split_asym_intro_payload(data: &[u8]) -> Option<([u8; 8], [u8; ASYM_INTRO_SYM_KEY_LEN])> {
     if data.len() < ASYM_INTRO_MIN_LEN {
         return None;
@@ -7382,6 +7492,7 @@ pub mod mock_transport {
         gateway: bool,
         channels: Channels,
         join_gate: crate::transport::join_gate::GateSettings,
+        packet_drop_policy: PacketDropPolicy,
     ) -> anyhow::Result<(
         TransportPublicKey,
         (
@@ -7396,7 +7507,7 @@ pub mod mock_transport {
         let addr: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
         let socket = Arc::new(
             MockSocket::new(
-                PacketDropPolicy::ReceiveAll,
+                packet_drop_policy,
                 PacketDelayPolicy::NoDelay,
                 addr,
                 channels,

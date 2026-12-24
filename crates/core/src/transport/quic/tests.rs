@@ -9484,7 +9484,7 @@ mod tests {
 
 /// Settings carrying a join gate: both endpoints of a pair get the same
 /// settings, so the joiner reads the credential and the gateway the gate.
-fn settings_with_join_gate(
+pub(in crate::transport::quic) fn settings_with_join_gate(
     gate: Option<crate::transport::join_gate::JoinGate>,
     credential: Option<crate::transport::join_gate::JoinGateCredential>,
 ) -> QuicSettings {
@@ -9498,11 +9498,16 @@ fn settings_with_join_gate(
     }
 }
 
-fn join_gate_credential(generation: u16, key: [u8; 32]) -> crate::transport::join_gate::JoinGateCredential {
+pub(in crate::transport::quic) fn join_gate_credential(
+    generation: u16,
+    key: [u8; 32],
+) -> crate::transport::join_gate::JoinGateCredential {
     crate::transport::join_gate::JoinGateCredential { generation, key }
 }
 
-fn join_gate_enabled(entries: &[(u16, [u8; 32])]) -> crate::transport::join_gate::JoinGate {
+pub(in crate::transport::quic) fn join_gate_enabled(
+    entries: &[(u16, [u8; 32])],
+) -> crate::transport::join_gate::JoinGate {
     crate::transport::join_gate::JoinGate::Enabled {
         entries: entries.to_vec(),
     }

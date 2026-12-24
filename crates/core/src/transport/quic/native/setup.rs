@@ -270,14 +270,37 @@ pub(in crate::transport) async fn connect_native<T: TimeSource>(
     // its connection. Each dial is a new connection (a new DCID).
     let attempt = || async {
         let connection = endpoint.dial_native(peer.addr, peer.key).await?;
-        finish(connection, peer, caps, endpoint.hello_version(), clock, end, None).await
+        finish(
+            connection,
+            peer,
+            caps,
+            endpoint.hello_version(),
+            clock,
+            end,
+            end + MIN_GATE_ACCEPT_WINDOW,
+            endpoint.join_gate(),
+            endpoint.local_public(),
+            false,
+        )
+        .await
     };
     // `biased`: the race first, as the punch arm never completes.
-    tokio::select! {
+    let (connection, presented_proof) = tokio::select! {
         biased;
-        done = race_attempts(attempt, budget, peer, clock, end) => done,
+        done = race_attempts(attempt, budget, peer, clock, end) => done?,
         never = punch_until(endpoint, peer.addr, clock, end) => match never {},
+    };
+    // The gate-accept byte is read after the race, so a Hello exchange that
+    // finished inside the window still gets `MIN_GATE_ACCEPT_WINDOW` to read
+    // it, while the race's window timer keeps cutting a silent peer at the
+    // window's end.
+    if presented_proof {
+        let left = (end + MIN_GATE_ACCEPT_WINDOW)
+            .saturating_sub(clock.now())
+            .max(MIN_GATE_ACCEPT_WINDOW);
+        await_gate_accept(&connection.connection, peer.is_gateway, clock, left).await?;
     }
+    Ok(connection)
 }
 
 /// Join the gateway `peer` with a native connection (#5940, phase B): the
@@ -302,12 +325,6 @@ pub(in crate::transport) async fn join_native<T: TimeSource>(
         ..peer
     };
     let end = window_end(clock, deadline, NATIVE_WINDOW)?;
-    // A join always waits for the gateway's gate-accept byte after the Hello
-    // exchange (`finish`, `MIN_GATE_ACCEPT_WINDOW`). That wait can run past
-    // the setup window when the exchange finished near its end, so the race
-    // below (and the attempt's own end) is given that much more; otherwise
-    // the race's window timer would drop the attempt before the byte is read.
-    let end = end + MIN_GATE_ACCEPT_WINDOW;
     PeerKey::of(peer.key).map_err(QuicConnectError::from)?;
     // The dial's Initials still go to the destination, so they are charged
     // as a client's are.
@@ -333,11 +350,23 @@ pub(in crate::transport) async fn join_native<T: TimeSource>(
             endpoint.hello_version(),
             clock,
             end,
-            Some(endpoint.join_gate()),
+            end + MIN_GATE_ACCEPT_WINDOW,
+            endpoint.join_gate(),
+            endpoint.local_public(),
+            false,
         )
         .await
     };
-    race_attempts(attempt, budget, peer, clock, end).await
+    let (connection, _) = race_attempts(attempt, budget, peer, clock, end).await?;
+    // A join always waits for the gateway's gate-accept byte after the Hello
+    // exchange. That wait can run past the setup window when the exchange
+    // finished near its end, so it gets `MIN_GATE_ACCEPT_WINDOW` past the
+    // window's end.
+    let left = (end + MIN_GATE_ACCEPT_WINDOW)
+        .saturating_sub(clock.now())
+        .max(MIN_GATE_ACCEPT_WINDOW);
+    await_gate_accept(&connection.connection, peer.is_gateway, clock, left).await?;
+    Ok(connection)
 }
 
 /// The client's attempts: `attempt` runs at once, and a second `attempt`
@@ -478,7 +507,89 @@ pub(in crate::transport) async fn accept_native<T: TimeSource>(
     };
     drop(waiter);
     drop(permit);
-    finish(connection, peer, caps, endpoint.hello_version(), clock, end, None).await
+    let (connection, _) = finish(
+        connection,
+        peer,
+        caps,
+        endpoint.hello_version(),
+        clock,
+        end,
+        end + MIN_GATE_ACCEPT_WINDOW,
+        endpoint.join_gate(),
+        endpoint.local_public(),
+        true,
+    )
+    .await?;
+    Ok(connection)
+}
+
+/// Verify a peer's join-gate proof carried in its native `Hello` TLVs, when
+/// this node's gate is enabled (`crate::transport::join_gate`). A refusal is
+/// logged through the rate-limited gate log and closes the connection with
+/// `JOIN_REFUSED`. Shared by the two accepting paths: a gateway's admitted
+/// join (`establish_gateway_join`) and a peer setup's server side
+/// (`accept_native`).
+pub(in crate::transport::quic) fn verify_join_gate(
+    gate_settings: &crate::transport::join_gate::GateSettings,
+    connection: &QuicConnection,
+    peer_tlvs: &[(u8, Vec<u8>)],
+    local_public: &TransportPublicKey,
+) -> Result<(), crate::transport::join_gate::GateRefusal> {
+    use crate::transport::join_gate as gate_mod;
+    let Some(gate) = gate_settings
+        .gateway
+        .as_deref()
+        .filter(|gate| gate.is_enabled())
+    else {
+        return Ok(());
+    };
+    let proof = gate_mod::proof_from_tlvs(peer_tlvs);
+    let verdict = match gate_mod::quic_transcript(connection.inner()) {
+        Some(transcript) => gate.verify(proof, &transcript, local_public.as_bytes()),
+        // No exporter value: cannot verify, so fail closed.
+        None => Err(gate_mod::GateRefusal::MissingProof),
+    };
+    match verdict {
+        Ok(generation) => {
+            gate_mod::record_accepted(generation, "quic");
+            Ok(())
+        }
+        Err(refusal) => {
+            gate_mod::record_refused(&refusal, "quic");
+            connection.closer().close_with_reason(
+                crate::transport::metrics::QuicCloseCode::JoinRefused,
+                b"join refused",
+            );
+            Err(refusal)
+        }
+    }
+}
+
+/// Send the join gate's accept byte (`join_gate::GATE_ACCEPTED`) on a
+/// unidirectional stream `connection` opens, within `limit` on `clock`.
+pub(in crate::transport::quic) async fn send_gate_accepted<T: TimeSource>(
+    connection: &QuicConnection,
+    clock: &T,
+    limit: Duration,
+) -> bool {
+    let sender = connection.inner().clone();
+    let write = async move {
+        let mut stream = sender.open_uni().await.map_err(|e| e.to_string())?;
+        stream
+            .write_all(&[crate::transport::join_gate::GATE_ACCEPTED])
+            .await
+            .map_err(|e| e.to_string())?;
+        stream.finish().map_err(|e| e.to_string())?;
+        // Wait until the joiner has acknowledged the byte before returning:
+        // the caller may close the connection at once (as the test-only
+        // `join_gateway` does), and a close stops retransmission, so without
+        // the acknowledgement the byte could be lost on the wire.
+        match stream.stopped().await.map_err(|e| e.to_string())? {
+            None => Ok(()),
+            Some(code) => Err(format!("the peer stopped the join-gate stream with {code}")),
+        }
+    };
+    matches!(clock.timeout(limit, write).await, Some(Ok(())))
 }
 
 /// When a client that started at `start` with its window ending at `end`
@@ -494,29 +605,40 @@ fn overlap_at(start: Duration, end: Duration) -> Duration {
 /// still needs one round trip to read it.
 const MIN_GATE_ACCEPT_WINDOW: Duration = Duration::from_millis(500);
 
-/// The Hello exchange on a new connection, within what is left of the window.
+/// The Hello exchange on a new connection, within what is left of the window
+/// (`window_end`), then (on the accepting side) the join gate.
 ///
-/// `join_gate` is `Some` for a join to a gateway ([`join_native`]): the
-/// joiner sends its join-gate proof in the Hello's TLV tail when it holds a
-/// passphrase (`transport::join_gate`), and then awaits the gateway's
-/// gate-accept byte before the connection is used. A gateway with a gate
-/// closes the connection with `JOIN_REFUSED` on a bad or missing proof, which
-/// [`await_gate_accept`] surfaces as [`HelloFailure::JoinRefused`].
+/// The client side sends its join-gate proof in the Hello's TLV tail when it
+/// holds a passphrase (`transport::join_gate`) and reports whether it did
+/// (`bool` in the result); the callers then await the peer's gate-accept byte
+/// outside the race's window timer (`connect_native` when a proof was
+/// presented, `join_native` always).
+///
+/// The server side (`accepting`: `accept_native`) verifies the peer's proof
+/// with [`verify_join_gate`] — a refusal closes with `JOIN_REFUSED`, which
+/// [`await_gate_accept`] surfaces as [`HelloFailure::JoinRefused`] — and
+/// sends the accept byte (within `gate_end`, the window plus
+/// `MIN_GATE_ACCEPT_WINDOW`) when it has a gate or the peer presented a proof,
+/// so a joiner that waits for it always finishes. A plain pair with neither a
+/// gate nor a passphrase keeps the pre-gate flow (no byte either way).
+#[allow(clippy::too_many_arguments)]
 async fn finish<T: TimeSource>(
     connection: QuicConnection,
     peer: NativePeer<'_>,
     caps: u32,
     version: [u8; 8],
     clock: &T,
-    end: Duration,
-    join_gate: Option<&crate::transport::join_gate::GateSettings>,
-) -> Result<NativeConnection, NativeSetupError> {
+    window_end: Duration,
+    gate_end: Duration,
+    join_gate: &crate::transport::join_gate::GateSettings,
+    local_public: &TransportPublicKey,
+    accepting: bool,
+) -> Result<(NativeConnection, bool), NativeSetupError> {
     let own = own_hello(peer.addr, caps, version);
-    let credential = join_gate.and_then(|gate| gate.credential.as_deref());
+    let credential = join_gate.credential.as_deref();
     let mut tlvs: Vec<(u8, Vec<u8>)> = Vec::new();
     if let Some(credential) = credential {
-        if let Some(transcript) = crate::transport::join_gate::quic_transcript(connection.inner())
-        {
+        if let Some(transcript) = crate::transport::join_gate::quic_transcript(connection.inner()) {
             let proof = credential.proof(&transcript, peer.key.as_bytes());
             tlvs.push((
                 crate::transport::join_gate::GATE_TLV_TYPE,
@@ -528,8 +650,9 @@ async fn finish<T: TimeSource>(
         .iter()
         .map(|(kind, value)| (*kind, value.as_slice()))
         .collect();
-    let left = end.saturating_sub(clock.now());
-    let (hello, _peer_tlvs) = exchange_with_tlvs(
+    let presented_proof = !tlvs.is_empty();
+    let left = window_end.saturating_sub(clock.now());
+    let (hello, peer_tlvs) = exchange_with_tlvs(
         &connection,
         &own,
         &tlvs,
@@ -539,25 +662,39 @@ async fn finish<T: TimeSource>(
         false,
     )
     .await?;
-    // Every join waits for the gateway's gate-accept byte (sent whether or
-    // not the gateway has a gate): a joiner that presented no passphrase to a
-    // gated gateway learns the refusal here, as `JOIN_REFUSED`, instead of
-    // handing a connection that is about to close up the stack.
-    if join_gate.is_some() {
-        let left = end
-            .saturating_sub(clock.now())
-            .max(MIN_GATE_ACCEPT_WINDOW);
-        await_gate_accept(&connection, peer.is_gateway, clock, left).await?;
+    // Both sides wait for / send the gate-accept byte: the grace past the
+    // window's end that `gate_end` carries.
+    let left = gate_end.saturating_sub(clock.now());
+    if accepting {
+        if verify_join_gate(join_gate, &connection, &peer_tlvs, local_public).is_err() {
+            return Err(NativeSetupError::Hello(HelloFailure::JoinRefused));
+        }
+        let gate_enabled = join_gate
+            .gateway
+            .as_deref()
+            .is_some_and(|gate| gate.is_enabled());
+        let peer_proved = crate::transport::join_gate::proof_from_tlvs(&peer_tlvs).is_some();
+        if gate_enabled || peer_proved {
+            if !send_gate_accepted(&connection, clock, left).await {
+                return Err(HelloFailure::ConnectionLost(
+                    "the peer did not take the join-gate reply".into(),
+                )
+                .into());
+            }
+        }
     }
-    Ok(NativeConnection {
-        connection,
-        peer: hello,
-    })
+    Ok((
+        NativeConnection {
+            connection,
+            peer: hello,
+        },
+        presented_proof,
+    ))
 }
 
-/// Wait, within `limit`, for the gateway's gate-accept byte on a stream it
-/// opens after verifying this joiner's proof. A gateway that refused the
-/// proof closed the connection with `JOIN_REFUSED`, which this reports as
+/// Wait, within `limit`, for the peer's gate-accept byte on a stream it opens
+/// after verifying this node's proof. A peer that refused the proof closed
+/// the connection with `JOIN_REFUSED`, which this reports as
 /// [`HelloFailure::JoinRefused`].
 async fn await_gate_accept<T: TimeSource>(
     connection: &QuicConnection,
@@ -595,9 +732,9 @@ async fn await_gate_accept<T: TimeSource>(
     };
     match clock.timeout(limit, read).await {
         Some(Ok(())) => Ok(()),
-        Some(Err(failure)) => Err(
-            super::exchange::peer_close(connection, peer_is_gateway).unwrap_or(failure)
-        ),
+        Some(Err(failure)) => {
+            Err(super::exchange::peer_close(connection, peer_is_gateway).unwrap_or(failure))
+        }
         None => Err(HelloFailure::TimedOut),
     }
 }
@@ -610,6 +747,7 @@ mod tests {
     use super::*;
     use crate::config::GlobalRng;
     use crate::transport::demux::{PUNCH_FIRST_BYTE, PUNCH_LEN};
+    use crate::transport::metrics::QuicCloseCode;
     use crate::transport::quic::native::punch::{INITIALS_PER_DIAL, PUNCH_BUDGET_BYTES};
     use crate::transport::quic::tests::{
         Pair, bounded, drive, other_hello_version, pair, pair_with, settings_with_hello,
@@ -1119,8 +1257,20 @@ mod tests {
                             };
                             let connection = a.dial_native(b_addr, &b_key).await?;
                             let end = clock.now() + NATIVE_WINDOW;
-                            finish(connection, to_b, 0, native_version::OWN, &clock, end, None)
-                                .await
+                            finish(
+                                connection,
+                                to_b,
+                                0,
+                                native_version::OWN,
+                                &clock,
+                                end,
+                                end + MIN_GATE_ACCEPT_WINDOW,
+                                a.join_gate(),
+                                a.local_public(),
+                                false,
+                            )
+                            .await
+                            .map(|(connection, _)| connection)
                         })
                     })
                     .collect();
@@ -1549,5 +1699,174 @@ mod tests {
             );
             assert!(pair.sent().is_empty());
         });
+    }
+
+    /// One peer-to-peer native setup (`connect_native` at a, `accept_native`
+    /// at b) with `settings` on both endpoints: what each side made of it.
+    fn native_peer_setup_with_gate(
+        network: &'static str,
+        settings: crate::transport::quic::QuicSettings,
+    ) -> (
+        Result<NativeConnection, NativeSetupError>,
+        Result<NativeConnection, NativeSetupError>,
+        Option<quinn::ConnectionError>,
+    ) {
+        let out = Arc::new(std::sync::Mutex::new(None));
+        let slot = out.clone();
+        bounded(move || async move {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair_with(network, net.addr(1), net.addr(2), None, settings).await;
+            let waiters = Arc::new(NativeWaiters::default());
+            let (a, b, clock) = (pair.a.clone(), pair.b.clone(), pair.time.clone());
+            let (a_addr, b_addr) = (pair.a_addr, pair.b_addr);
+            let (a_key, b_key) = (pair.a_keys.public().clone(), pair.b_keys.public().clone());
+            let w = waiters.clone();
+            let (client, server) = drive(&pair.time, LIMIT, async move {
+                let router = route(&b, &w);
+                let deadline = clock.now() + Duration::from_secs(60);
+                let budgets = (PunchBudget::default(), PunchBudget::default());
+                let both = tokio::join!(
+                    connect_native(
+                        &a,
+                        &budgets.0,
+                        test_peer(b_addr, &b_key),
+                        0,
+                        &clock,
+                        deadline
+                    ),
+                    accept_native(
+                        &b,
+                        &w,
+                        &budgets.1,
+                        test_peer(a_addr, &a_key),
+                        0,
+                        &clock,
+                        deadline
+                    ),
+                );
+                router.abort();
+                both
+            })
+            .await;
+            // A client that finished its Hello exchange before a refusal
+            // reached it: observe the close the server sent, if one comes
+            // within a second of virtual time (inside `drive`, so the
+            // simulation clock keeps advancing).
+            let client_close = match &client {
+                Ok(conn) => {
+                    let inner = conn.connection.inner().clone();
+                    let clock = pair.time.clone();
+                    drive(&pair.time, Duration::from_secs(5), async move {
+                        clock
+                            .timeout(Duration::from_secs(1), async move { inner.closed().await })
+                            .await
+                    })
+                    .await
+                }
+                Err(_) => None,
+            };
+            *slot.lock().unwrap() = Some((client, server, client_close));
+        });
+        out.lock().unwrap().take().expect("the setup ran")
+    }
+
+    const NATIVE_GATE_KEY: [u8; 32] = [0x5A; 32];
+
+    /// The close code a connection ended with, when it was a `QuicCloseCode`.
+    fn close_code_of(error: &Option<quinn::ConnectionError>) -> Option<QuicCloseCode> {
+        let Some(quinn::ConnectionError::ApplicationClosed(close)) = error else {
+            return None;
+        };
+        QuicCloseCode::from_code(close.error_code.into_inner())
+    }
+
+    /// Node-to-node (not a gateway) native setup: a server with a gate
+    /// refuses a client that presents no proof. The server never accepts and
+    /// closes the connection with `JOIN_REFUSED`, which the client sees.
+    #[test]
+    fn a_native_peer_setup_refuses_a_peer_without_a_proof() {
+        use crate::transport::quic::tests::{join_gate_enabled, settings_with_join_gate};
+        let settings =
+            settings_with_join_gate(Some(join_gate_enabled(&[(1, NATIVE_GATE_KEY)])), None);
+        let (client, server, client_close) =
+            native_peer_setup_with_gate("native-peer-gate-missing", settings);
+        assert!(
+            matches!(
+                server,
+                Err(NativeSetupError::Hello(HelloFailure::JoinRefused))
+            ),
+            "the accepting side refuses without a proof: {server:?}"
+        );
+        // The client holds no passphrase, so it did not wait for a gate
+        // reply: either its exchange already read the refusal, or its
+        // connection is closed by the server with `JOIN_REFUSED`.
+        match client {
+            Err(NativeSetupError::Hello(HelloFailure::JoinRefused)) => {}
+            Ok(_) => assert_eq!(
+                close_code_of(&client_close),
+                Some(QuicCloseCode::JoinRefused),
+                "the joiner's connection must be closed with JOIN_REFUSED: {client_close:?}"
+            ),
+            Err(error) => panic!("unexpected joiner outcome: {error:?}"),
+        }
+    }
+
+    /// Node-to-node native setup with the wrong passphrase is refused too.
+    #[test]
+    fn a_native_peer_setup_refuses_a_wrong_passphrase() {
+        use crate::transport::quic::tests::{
+            join_gate_credential, join_gate_enabled, settings_with_join_gate,
+        };
+        let settings = settings_with_join_gate(
+            Some(join_gate_enabled(&[(1, NATIVE_GATE_KEY)])),
+            Some(join_gate_credential(1, [0x99; 32])),
+        );
+        let (client, server, _) = native_peer_setup_with_gate("native-peer-gate-wrong", settings);
+        assert!(
+            matches!(
+                server,
+                Err(NativeSetupError::Hello(HelloFailure::JoinRefused))
+            ),
+            "{server:?}"
+        );
+        assert!(
+            matches!(
+                client,
+                Err(NativeSetupError::Hello(HelloFailure::JoinRefused))
+            ),
+            "{client:?}"
+        );
+    }
+
+    /// Node-to-node native setup with a valid proof connects on both sides
+    /// when both endpoints carry the gate settings.
+    #[test]
+    fn a_native_peer_setup_admits_a_peer_with_the_passphrase() {
+        use crate::transport::quic::tests::{
+            join_gate_credential, join_gate_enabled, settings_with_join_gate,
+        };
+        let settings = settings_with_join_gate(
+            Some(join_gate_enabled(&[(1, NATIVE_GATE_KEY)])),
+            Some(join_gate_credential(1, NATIVE_GATE_KEY)),
+        );
+        let (client, server, client_close) =
+            native_peer_setup_with_gate("native-peer-gate-ok", settings);
+        let client = client.expect("the client's setup");
+        let server = server.expect("the server's setup");
+        assert!(client.connection.closer().is_open());
+        assert!(server.connection.closer().is_open());
+        assert!(client_close.is_none(), "an admitted connection stays open");
+    }
+
+    /// A node with no `join-gate` configured admits any peer, as before the
+    /// gate existed.
+    #[test]
+    fn a_native_peer_setup_without_a_gate_admits_any_peer() {
+        use crate::transport::quic::tests::settings_with_join_gate;
+        let settings = settings_with_join_gate(None, None);
+        let (client, server, _) = native_peer_setup_with_gate("native-peer-gate-unset", settings);
+        client.expect("the client's setup");
+        server.expect("the server's setup");
     }
 }
