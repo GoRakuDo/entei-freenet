@@ -9600,6 +9600,97 @@ fn a_join_gate_admits_a_joiner_on_an_allowed_older_generation() {
     admitted.expect("the gateway's join");
 }
 
+/// A joiner whose Hello exchange finishes just before its setup window ends
+/// still reads the gateway's gate-accept byte: the join's window carries
+/// `MIN_GATE_ACCEPT_WINDOW` of grace past the Hello, so the race's window
+/// timer does not drop the attempt while the byte is one round trip away.
+#[test]
+fn a_join_gate_accept_after_a_hello_at_the_window_end_is_still_read() {
+    use super::native::punch::PunchBudget;
+    use super::native::setup::{NativePeer, join_native};
+    let settings = settings_with_join_gate(
+        Some(join_gate_enabled(&[(3, GATE_KEY)])),
+        Some(join_gate_credential(3, GATE_KEY)),
+    );
+    let out = Arc::new(Mutex::new(None));
+    let slot = out.clone();
+    bounded(move || async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(
+            "quic-gate-late-accept",
+            net.addr(1),
+            net.addr(2),
+            None,
+            settings,
+        )
+        .await;
+        let (joiner, gateway, gateway_addr) = (pair.a.clone(), pair.b.clone(), pair.b_addr);
+        let key = pair.b_keys.public().clone();
+        assert!(enable_admission(&gateway, pair.time.clone()));
+        let time = pair.time.clone();
+        let joined = drive(&pair.time, Duration::from_secs(60), async move {
+            let client = async {
+                let budget = PunchBudget::default();
+                let peer = NativePeer {
+                    addr: gateway_addr,
+                    key: &key,
+                    is_gateway: false,
+                };
+                let deadline = time.now() + Duration::from_secs(20);
+                join_native(&joiner, &budget, peer, 0, &time, deadline).await
+            };
+            let server = async {
+                match gateway.accept_attempt().await {
+                    Some(super::EndpointAttempt::Joiner(joiner)) => {
+                        let hello_version = joiner.hello_version();
+                        let (connection, _charge) =
+                            joiner.establish().await.expect("the handshake");
+                        // The gateway's Hello goes out near the end of the
+                        // joiner's 8 s window, and the accept byte a round
+                        // trip later, past that window.
+                        time.sleep(Duration::from_millis(7_800)).await;
+                        let own = super::native::setup::own_hello(gateway_addr, 0, hello_version);
+                        super::native::exchange::exchange_with_tlvs(
+                            &connection,
+                            &own,
+                            &[],
+                            false,
+                            &time,
+                            Duration::from_secs(5),
+                            true,
+                        )
+                        .await
+                        .expect("the gateway's Hello");
+                        time.sleep(Duration::from_millis(300)).await;
+                        let sender = connection.inner().clone();
+                        let mut stream = sender.open_uni().await.expect("a uni stream");
+                        stream
+                            .write_all(&[crate::transport::join_gate::GATE_ACCEPTED])
+                            .await
+                            .expect("the accept byte");
+                        stream.finish().expect("finish the stream");
+                        // Hold the connection until the joiner has read it.
+                        time.sleep(Duration::from_secs(1)).await;
+                    }
+                    Some(super::EndpointAttempt::Allowed(_)) | None => {
+                        panic!("an admitted joiner")
+                    }
+                }
+            };
+            tokio::join!(client, server).0
+        })
+        .await;
+        let joined = joined.expect("the joiner's native join");
+        *slot.lock().unwrap() = Some((joined.peer.hello.protoc_version,));
+    });
+    let (version,) = out.lock().unwrap().take().expect("the join ran");
+    assert_eq!(
+        version,
+        crate::transport::connection_handler::native_version::OWN
+    );
+}
+
 /// A joiner naming a generation the gateway does not allow is closed with
 /// `JOIN_REFUSED`, on both ends, and never handed to the node.
 #[test]

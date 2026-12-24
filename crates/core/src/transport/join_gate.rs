@@ -30,8 +30,8 @@
 //! joiner is admitted as before, so a node with no `join-gate` setting is
 //! unchanged. See §11.4 of the design doc.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ring_crypto::hmac;
 use sha2::{Digest, Sha256};
@@ -341,23 +341,75 @@ impl std::fmt::Debug for GateSettings {
     }
 }
 
-/// How many refused joiners are logged at `info`; the rest drop to `debug`.
-/// A reachable gateway can be scanned continuously, so an unbounded `info`
-/// line per refused packet would be noise.
+/// How many refused joiners are logged at `info` per [`REFUSAL_INFO_WINDOW`];
+/// the rest drop to `debug`. A reachable gateway can be scanned continuously,
+/// so an unbounded `info` line per refused packet would be noise.
 pub(crate) const REFUSAL_INFO_LIMIT: u64 = 10;
 
-/// Process-wide count of refusals, used to rate-limit the refusal log.
-static GATE_REFUSED_COUNT: AtomicU64 = AtomicU64::new(0);
+/// How long the refusal `info` budget lasts before it refills: a scan days
+/// after the process started shows up in the logs again.
+pub(crate) const REFUSAL_INFO_WINDOW: Duration = Duration::from_secs(60);
 
-/// Whether the refusal numbered `seen` (0-based) is still logged at `info`.
-fn refusal_logged_at_info(seen: u64) -> bool {
-    seen < REFUSAL_INFO_LIMIT
+/// Rate-limits the refusal log: up to [`REFUSAL_INFO_LIMIT`] refusals per
+/// [`REFUSAL_INFO_WINDOW`] go out at `info`, and the rest only at `debug`.
+#[derive(Default)]
+struct RefusalLog {
+    /// `None` until the first refusal.
+    window_start: Option<Instant>,
+    /// Refusals logged at `info` in the current window.
+    logged: u64,
+    /// Refusals in the current window logged at `debug` only.
+    suppressed: u64,
 }
 
+/// What [`RefusalLog::record`] tells the caller to log.
+#[derive(Debug, PartialEq, Eq)]
+struct RefusalLogAction {
+    /// This refusal is logged at `info` (otherwise `debug`).
+    at_info: bool,
+    /// Refusals in the window that just elapsed which were not logged at
+    /// `info`, for one summary line (0: none, or no window elapsed).
+    suppressed_previous: u64,
+}
+
+impl RefusalLog {
+    fn record(&mut self, now: Instant) -> RefusalLogAction {
+        let mut suppressed_previous = 0;
+        match self.window_start {
+            Some(start) if now.saturating_duration_since(start) >= REFUSAL_INFO_WINDOW => {
+                suppressed_previous = self.suppressed;
+                self.window_start = Some(now);
+                self.logged = 0;
+                self.suppressed = 0;
+            }
+            Some(_) => {}
+            None => self.window_start = Some(now),
+        }
+        let at_info = self.logged < REFUSAL_INFO_LIMIT;
+        if at_info {
+            self.logged += 1;
+        } else {
+            self.suppressed += 1;
+        }
+        RefusalLogAction {
+            at_info,
+            suppressed_previous,
+        }
+    }
+}
+
+/// Process-wide refusal log rate limiter.
+static GATE_REFUSAL_LOG: Mutex<RefusalLog> = Mutex::new(RefusalLog {
+    window_start: None,
+    logged: 0,
+    suppressed: 0,
+});
+
 /// Log an accepted joiner. `generation` is logged with the accept, which is
-/// how an operator sees which generation's clients remain.
+/// how an operator sees which generation's clients remain. `debug`: every
+/// accepted join would otherwise be one `info` line each.
 pub(crate) fn record_accepted(generation: u16, transport: &str) {
-    tracing::info!(
+    tracing::debug!(
         generation,
         transport,
         "Join gate accepted a joiner's proof"
@@ -365,11 +417,22 @@ pub(crate) fn record_accepted(generation: u16, transport: &str) {
 }
 
 /// Count (and log, naming the generation when the proof named one) a refused
-/// joiner. Only the first [`REFUSAL_INFO_LIMIT`] refusals go out at `info`;
-/// later ones are logged at `debug`.
+/// joiner. Only the first [`REFUSAL_INFO_LIMIT`] refusals of each
+/// [`REFUSAL_INFO_WINDOW`] go out at `info`; later ones are logged at `debug`,
+/// and the first refusal of the next window adds one `info` summary of how
+/// many were held back.
 pub(crate) fn record_refused(refusal: &GateRefusal, transport: &str) {
-    let seen = GATE_REFUSED_COUNT.fetch_add(1, Ordering::Relaxed);
-    if refusal_logged_at_info(seen) {
+    let action = GATE_REFUSAL_LOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .record(Instant::now());
+    if action.suppressed_previous > 0 {
+        tracing::info!(
+            suppressed = action.suppressed_previous,
+            "Join gate refused more joiners in the previous minute (logged at debug)"
+        );
+    }
+    if action.at_info {
         tracing::info!(
             generation = refusal.generation(),
             reason = refusal.label(),
@@ -675,10 +738,58 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_refusals_are_logged_at_info() {
-        assert!(refusal_logged_at_info(0));
-        assert!(refusal_logged_at_info(REFUSAL_INFO_LIMIT - 1));
-        assert!(!refusal_logged_at_info(REFUSAL_INFO_LIMIT));
-        assert!(!refusal_logged_at_info(u64::MAX));
+    fn only_the_first_refusals_of_each_window_are_logged_at_info() {
+        let start = Instant::now();
+        let mut log = RefusalLog::default();
+        for i in 0..REFUSAL_INFO_LIMIT {
+            let action = log.record(start + Duration::from_millis(i));
+            assert_eq!(
+                action,
+                RefusalLogAction {
+                    at_info: true,
+                    suppressed_previous: 0
+                },
+                "refusal {i}"
+            );
+        }
+        // The rest of the window is held back at `debug`.
+        let before_rollover = start + Duration::from_secs(30);
+        for i in 0..5 {
+            let action = log.record(before_rollover + Duration::from_millis(i));
+            assert_eq!(
+                action,
+                RefusalLogAction {
+                    at_info: false,
+                    suppressed_previous: 0
+                },
+                "suppressed refusal {i}"
+            );
+        }
+        // A new window refills the budget and reports the held-back count
+        // once, on its first refusal.
+        let next_window = start + REFUSAL_INFO_WINDOW + Duration::from_millis(1);
+        assert_eq!(
+            log.record(next_window),
+            RefusalLogAction {
+                at_info: true,
+                suppressed_previous: 5
+            }
+        );
+        assert_eq!(
+            log.record(next_window + Duration::from_millis(1)),
+            RefusalLogAction {
+                at_info: true,
+                suppressed_previous: 0
+            }
+        );
+        // A later window with nothing held back reports no summary.
+        let quiet = next_window + REFUSAL_INFO_WINDOW;
+        assert_eq!(
+            log.record(quiet),
+            RefusalLogAction {
+                at_info: true,
+                suppressed_previous: 0
+            }
+        );
     }
 }

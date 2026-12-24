@@ -302,6 +302,12 @@ pub(in crate::transport) async fn join_native<T: TimeSource>(
         ..peer
     };
     let end = window_end(clock, deadline, NATIVE_WINDOW)?;
+    // A join always waits for the gateway's gate-accept byte after the Hello
+    // exchange (`finish`, `MIN_GATE_ACCEPT_WINDOW`). That wait can run past
+    // the setup window when the exchange finished near its end, so the race
+    // below (and the attempt's own end) is given that much more; otherwise
+    // the race's window timer would drop the attempt before the byte is read.
+    let end = end + MIN_GATE_ACCEPT_WINDOW;
     PeerKey::of(peer.key).map_err(QuicConnectError::from)?;
     // The dial's Initials still go to the destination, so they are charged
     // as a client's are.
