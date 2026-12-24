@@ -211,6 +211,7 @@ pub(super) fn outcome_of(error: &NativeSetupError) -> NativeSetupOutcome {
             HelloFailure::Refused(_) | HelloFailure::PeerRefusedHello => O::HelloRefused,
             HelloFailure::Incompatible(_) | HelloFailure::RejectedVersion => O::HelloVersion,
             HelloFailure::TimedOut | HelloFailure::ConnectionLost(_) => O::HelloLost,
+            HelloFailure::JoinRefused => O::JoinRefused,
         },
     }
 }

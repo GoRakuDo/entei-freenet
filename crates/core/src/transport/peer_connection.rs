@@ -790,7 +790,8 @@ fn receipt_policy(payload: &SymmetricMessagePayload, ack_remote_noops: bool) -> 
         }
         SymmetricMessagePayload::ShortMessage { .. }
         | SymmetricMessagePayload::StreamFragment { .. }
-        | SymmetricMessagePayload::Upgrade(_) => ReceiptPolicy::Ack {
+        | SymmetricMessagePayload::Upgrade(_)
+        | SymmetricMessagePayload::JoinGateProof { .. } => ReceiptPolicy::Ack {
             reack_duplicate: true,
         },
         SymmetricMessagePayload::AckConnection { .. }
@@ -1959,7 +1960,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                                 }
                             }
                         }
-                        SymmetricMessagePayload::AckConnection { .. } | SymmetricMessagePayload::AckConnectionV2 { .. } | SymmetricMessagePayload::ShortMessage { .. } | SymmetricMessagePayload::StreamFragment { .. } | SymmetricMessagePayload::Upgrade(_) => {}
+                        SymmetricMessagePayload::AckConnection { .. } | SymmetricMessagePayload::AckConnectionV2 { .. } | SymmetricMessagePayload::ShortMessage { .. } | SymmetricMessagePayload::StreamFragment { .. } | SymmetricMessagePayload::Upgrade(_) | SymmetricMessagePayload::JoinGateProof { .. } => {}
                     }
 
                     {
@@ -3689,6 +3690,10 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             NoOp => Ok(None),
             // Ping and Pong are handled earlier in recv() before process_inbound is called
             Ping { .. } | Pong { .. } => Ok(None),
+            // A join gate proof is only part of a gateway join's handshake
+            // completion packet, which never reaches an established
+            // connection; ignore it if one does.
+            JoinGateProof { .. } => Ok(None),
         }
     }
 

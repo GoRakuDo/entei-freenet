@@ -884,6 +884,10 @@ pub(in crate::node) struct P2pConnManager {
     quic: crate::transport::quic::breaker::Gated<crate::transport::quic::QuicSettings>,
     /// What the upgrade policy reads from the configuration and the breaker.
     quic_policy: crate::transport::quic::upgrade::policy::QuicPolicyConfig,
+    /// The join gate settings (`entei-freenet` fork, design §11), from the
+    /// node's configuration: a gateway's allowed passphrase generations and a
+    /// joiner's passphrase. Used to open the transport.
+    join_gate: crate::transport::join_gate::GateSettings,
     /// Test-only override for the #5161 version-carrying-ack floor, threaded
     /// into the transport handler. `None` in production.
     /// See `NodeConfig::ack_version_floor_override`.
@@ -1698,6 +1702,10 @@ impl P2pConnManager {
                 quic.breaker,
                 quic_memory_limit,
             );
+        // The join gate (`entei-freenet` fork, design §11): parsed once here so
+        // a malformed entry is reported at startup, and handed to the
+        // transport when it opens.
+        let join_gate = config.config.network_api.join_gate_settings();
 
         config
             .config
@@ -1725,6 +1733,7 @@ impl P2pConnManager {
             check_version: !config.config.network_api.ignore_protocol_version,
             ack_version_floor_override: config.ack_version_floor_override,
             advertised_version_override: config.advertised_version_override,
+            join_gate,
             task_registrar: task_monitor.late_registrar(),
             transport_has_quic: false,
             bandwidth_limit: config
@@ -1878,6 +1887,7 @@ impl P2pConnManager {
                 quic_policy: Some(self.quic_policy),
                 advertised_version_override: self.advertised_version_override,
                 task_registrar: Some(self.task_registrar.clone()),
+                join_gate: self.join_gate.clone(),
             },
         )
         .await?;
@@ -1932,6 +1942,7 @@ impl P2pConnManager {
             ack_version_floor_override,
             quic,
             quic_policy,
+            join_gate,
             advertised_version_override,
             task_registrar,
             transport_has_quic: _,
@@ -2045,6 +2056,7 @@ impl P2pConnManager {
             // Used by open_udp_transport like the fields above.
             quic,
             quic_policy,
+            join_gate,
             advertised_version_override,
             task_registrar,
             transport_has_quic,

@@ -6094,6 +6094,7 @@ impl Scripted {
             hello_version: None,
             link_quality: None,
             floor_gate_percent: 0,
+            join_gate: Default::default(),
         };
         let (a_keys, b_keys) = (TransportKeypair::new(), TransportKeypair::new());
         let mut tasks = Vec::new();

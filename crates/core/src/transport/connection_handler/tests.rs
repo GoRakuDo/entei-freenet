@@ -34,3 +34,6 @@ mod handshake_bounds;
 
 /// A restart handshake pending on an established address.
 mod restart_handshake;
+
+/// The UDP join gate (`entei-freenet` fork, design §11).
+mod udp_join_gate;

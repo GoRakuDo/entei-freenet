@@ -436,6 +436,9 @@ labelled_counters! {
         VersionIncompatible => "version_incompatible",
         /// A native connection's peer sent a malformed or oversized `Hello`.
         HelloRefused => "hello_refused",
+        /// The gateway's join gate refused a joiner's proof (entei fork,
+        /// design §11).
+        JoinRefused => "join_refused",
     }
 }
 
@@ -700,6 +703,9 @@ labelled_counters! {
         HelloVersion => "hello_version",
         /// The Hello exchange ran out of time or lost its connection.
         HelloLost => "hello_lost",
+        /// The gateway's join gate refused this joiner's proof (entei fork,
+        /// design §11).
+        JoinRefused => "join_refused",
         /// The node has no QUIC upgrades hub (no endpoint, policy or task
         /// registrar), so it cannot set one up.
         Unavailable => "unavailable",
@@ -830,6 +836,9 @@ labelled_counters! {
         /// queue of handed-over joins was full (or the node gone), so it was
         /// closed.
         HandoffFull => "handoff_full",
+        /// The gateway's join gate refused the joiner's proof (entei fork,
+        /// design §11): the connection was closed with `join_refused`.
+        JoinRefused => "join_refused",
         /// A joiner connection reached the end of admission after its QUIC
         /// stack was gone (the endpoint died and was rebuilt, or the node is
         /// stopping), so it was closed. Not a full queue: the rebuilt stack
@@ -886,6 +895,7 @@ impl NativeSetupOutcome {
             | Self::UnusableKey
             | Self::HelloRefused
             | Self::HelloVersion
+            | Self::JoinRefused
             | Self::Unavailable
             | Self::Disabled
             | Self::PathsFull => false,
@@ -3973,6 +3983,9 @@ impl TransportMetrics {
             quic_close_sent_hello_refused: get64(
                 &self.quic_close_sent[QuicCloseCode::HelloRefused as usize],
             ),
+            quic_close_sent_join_refused: get64(
+                &self.quic_close_sent[QuicCloseCode::JoinRefused as usize],
+            ),
             quic_close_received: std::array::from_fn(|i| get64(&self.quic_close_received[i])),
             quic_upgrade: std::array::from_fn(|i| get64(&self.quic_upgrade[i])),
             quic_fallback: std::array::from_fn(|i| get64(&self.quic_fallback[i])),
@@ -4737,6 +4750,9 @@ pub struct TransportSnapshot {
     pub quic_close_sent_version_incompatible: u64,
     /// Native QUIC connections this node closed with `hello_refused`.
     pub quic_close_sent_hello_refused: u64,
+    /// Native QUIC connections this node closed with `join_refused` (the
+    /// join gate refused the joiner's proof).
+    pub quic_close_sent_join_refused: u64,
     /// QUIC connections closed by the peer's application close, by
     /// [`QuicCloseCode`] in order; the last slot is a code this node does not
     /// know (`quic_close_received_<label>`, `..._unknown_code`).
@@ -5207,6 +5223,7 @@ impl TransportSnapshot {
             quic_close_sent_over_budget,
             quic_close_sent_version_incompatible,
             quic_close_sent_hello_refused,
+            quic_close_sent_join_refused,
             quic_close_received,
             quic_upgrade,
             quic_fallback,
@@ -5414,6 +5431,7 @@ impl TransportSnapshot {
         self.quic_close_sent_over_budget = quic_close_sent_over_budget;
         self.quic_close_sent_version_incompatible = quic_close_sent_version_incompatible;
         self.quic_close_sent_hello_refused = quic_close_sent_hello_refused;
+        self.quic_close_sent_join_refused = quic_close_sent_join_refused;
         self.quic_close_received = quic_close_received;
         self.quic_upgrade = quic_upgrade;
         self.quic_fallback = quic_fallback;
@@ -5721,6 +5739,9 @@ struct SnapshotExtras {
     pub quic_close_sent_version_incompatible: u64,
     /// Native QUIC connections this node closed with `hello_refused`.
     pub quic_close_sent_hello_refused: u64,
+    /// Native QUIC connections this node closed with `join_refused` (the
+    /// join gate refused the joiner's proof).
+    pub quic_close_sent_join_refused: u64,
     /// QUIC connections closed by the peer's application close, by
     /// [`QuicCloseCode`] in order; the last slot is a code this node does not
     /// know (`quic_close_received_<label>`, `..._unknown_code`).
@@ -6000,6 +6021,7 @@ impl SnapshotExtras {
             || self.quic_close_sent_over_budget != 0
             || self.quic_close_sent_version_incompatible != 0
             || self.quic_close_sent_hello_refused != 0
+            || self.quic_close_sent_join_refused != 0
             || self.quic_close_received.iter().any(|n| *n != 0)
             || self.quic_upgrade.iter().any(|n| *n != 0)
             || self.quic_fallback.iter().any(|n| *n != 0)
@@ -7629,6 +7651,7 @@ mod tests {
             QuicCloseCode::OverBudget => snap.quic_close_sent_over_budget,
             QuicCloseCode::VersionIncompatible => snap.quic_close_sent_version_incompatible,
             QuicCloseCode::HelloRefused => snap.quic_close_sent_hello_refused,
+            QuicCloseCode::JoinRefused => snap.quic_close_sent_join_refused,
         }
     }
 
@@ -9143,6 +9166,7 @@ mod tests {
             "quic_close_sent_over_budget",
             "quic_close_sent_version_incompatible",
             "quic_close_sent_hello_refused",
+            "quic_close_sent_join_refused",
             "quic_close_received",
             "quic_upgrade",
             "quic_fallback",

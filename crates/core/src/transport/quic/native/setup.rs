@@ -25,7 +25,7 @@ use std::time::Duration;
 use futures::future::FusedFuture;
 use tokio::sync::mpsc;
 
-use super::exchange::{HelloFailure, PeerHello, exchange};
+use super::exchange::{HelloFailure, PeerHello, exchange_with_tlvs};
 use super::hello::Hello;
 use super::punch::{CLIENT_BYTES_PER_DIAL, PUNCH_BYTES_PER_DIAL, PunchBudget, PunchRefusal, punch};
 use super::waiters::{MAX_IN_FLIGHT, NativeAttempt, NativeWaiter, NativeWaiters, Slot};
@@ -270,7 +270,7 @@ pub(in crate::transport) async fn connect_native<T: TimeSource>(
     // its connection. Each dial is a new connection (a new DCID).
     let attempt = || async {
         let connection = endpoint.dial_native(peer.addr, peer.key).await?;
-        finish(connection, peer, caps, endpoint.hello_version(), clock, end).await
+        finish(connection, peer, caps, endpoint.hello_version(), clock, end, None).await
     };
     // `biased`: the race first, as the punch arm never completes.
     tokio::select! {
@@ -320,7 +320,16 @@ pub(in crate::transport) async fn join_native<T: TimeSource>(
     let _peer_stats = crate::transport::TRANSPORT_METRICS.track_peer(peer.addr);
     let attempt = || async {
         let connection = endpoint.dial_native(peer.addr, peer.key).await?;
-        finish(connection, peer, caps, endpoint.hello_version(), clock, end).await
+        finish(
+            connection,
+            peer,
+            caps,
+            endpoint.hello_version(),
+            clock,
+            end,
+            Some(endpoint.join_gate()),
+        )
+        .await
     };
     race_attempts(attempt, budget, peer, clock, end).await
 }
@@ -463,7 +472,7 @@ pub(in crate::transport) async fn accept_native<T: TimeSource>(
     };
     drop(waiter);
     drop(permit);
-    finish(connection, peer, caps, endpoint.hello_version(), clock, end).await
+    finish(connection, peer, caps, endpoint.hello_version(), clock, end, None).await
 }
 
 /// When a client that started at `start` with its window ending at `end`
@@ -474,6 +483,13 @@ fn overlap_at(start: Duration, end: Duration) -> Duration {
 }
 
 /// The Hello exchange on a new connection, within what is left of the window.
+///
+/// `join_gate` is `Some` for a join to a gateway ([`join_native`]): the
+/// joiner sends its join-gate proof in the Hello's TLV tail when it holds a
+/// passphrase (`transport::join_gate`), and then awaits the gateway's
+/// gate-accept byte before the connection is used. A gateway with a gate
+/// closes the connection with `JOIN_REFUSED` on a bad or missing proof, which
+/// [`await_gate_accept`] surfaces as [`HelloFailure::JoinRefused`].
 async fn finish<T: TimeSource>(
     connection: QuicConnection,
     peer: NativePeer<'_>,
@@ -481,14 +497,95 @@ async fn finish<T: TimeSource>(
     version: [u8; 8],
     clock: &T,
     end: Duration,
+    join_gate: Option<&crate::transport::join_gate::GateSettings>,
 ) -> Result<NativeConnection, NativeSetupError> {
     let own = own_hello(peer.addr, caps, version);
+    let credential = join_gate.and_then(|gate| gate.credential.as_deref());
+    let mut tlvs: Vec<(u8, Vec<u8>)> = Vec::new();
+    if let Some(credential) = credential {
+        if let Some(transcript) = crate::transport::join_gate::quic_transcript(connection.inner())
+        {
+            let proof = credential.proof(&transcript, peer.key.as_bytes());
+            tlvs.push((
+                crate::transport::join_gate::GATE_TLV_TYPE,
+                proof.encode().to_vec(),
+            ));
+        }
+    }
+    let tlvs: Vec<(u8, &[u8])> = tlvs
+        .iter()
+        .map(|(kind, value)| (*kind, value.as_slice()))
+        .collect();
     let left = end.saturating_sub(clock.now());
-    let hello = exchange(&connection, &own, peer.is_gateway, clock, left).await?;
+    let (hello, _peer_tlvs) = exchange_with_tlvs(
+        &connection,
+        &own,
+        &tlvs,
+        peer.is_gateway,
+        clock,
+        left,
+        false,
+    )
+    .await?;
+    // Every join waits for the gateway's gate-accept byte (sent whether or
+    // not the gateway has a gate): a joiner that presented no passphrase to a
+    // gated gateway learns the refusal here, as `JOIN_REFUSED`, instead of
+    // handing a connection that is about to close up the stack.
+    if join_gate.is_some() {
+        let left = end.saturating_sub(clock.now());
+        await_gate_accept(&connection, peer.is_gateway, clock, left).await?;
+    }
     Ok(NativeConnection {
         connection,
         peer: hello,
     })
+}
+
+/// Wait, within `limit`, for the gateway's gate-accept byte on a stream it
+/// opens after verifying this joiner's proof. A gateway that refused the
+/// proof closed the connection with `JOIN_REFUSED`, which this reports as
+/// [`HelloFailure::JoinRefused`].
+async fn await_gate_accept<T: TimeSource>(
+    connection: &QuicConnection,
+    peer_is_gateway: bool,
+    clock: &T,
+    limit: Duration,
+) -> Result<(), HelloFailure> {
+    use crate::transport::join_gate::GATE_ACCEPTED;
+    let reader = connection.inner().clone();
+    let read = async move {
+        let mut stream = match reader.accept_uni().await {
+            Ok(stream) => stream,
+            Err(e) => return Err(HelloFailure::ConnectionLost(e.to_string())),
+        };
+        let mut byte = [0u8; 1];
+        match stream.read_exact(&mut byte).await {
+            Ok(()) => {}
+            Err(quinn::ReadExactError::FinishedEarly(_)) => {
+                return Err(HelloFailure::ConnectionLost(
+                    "a short join-gate reply".to_string(),
+                ));
+            }
+            Err(quinn::ReadExactError::ReadError(e)) => {
+                return Err(HelloFailure::ConnectionLost(e.to_string()));
+            }
+        }
+        if byte[0] == GATE_ACCEPTED {
+            Ok(())
+        } else {
+            Err(HelloFailure::ConnectionLost(format!(
+                "unexpected join-gate reply {:#x}",
+                byte[0]
+            )))
+        }
+    };
+    match clock.timeout(limit, read).await {
+        Some(Ok(())) => Ok(()),
+        Some(Err(failure)) => Err(
+            super::exchange::peer_close(connection, peer_is_gateway).unwrap_or(failure)
+        ),
+        None => Err(HelloFailure::TimedOut),
+    }
 }
 
 #[cfg(test)]
@@ -1008,7 +1105,8 @@ mod tests {
                             };
                             let connection = a.dial_native(b_addr, &b_key).await?;
                             let end = clock.now() + NATIVE_WINDOW;
-                            finish(connection, to_b, 0, native_version::OWN, &clock, end).await
+                            finish(connection, to_b, 0, native_version::OWN, &clock, end, None)
+                                .await
                         })
                     })
                     .collect();

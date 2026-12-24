@@ -404,6 +404,8 @@ impl Default for ConfigArgs {
                 quic_data_percent: None,   // Default: this release's share of pairs
                 quic_floor_gate_percent: None, // Default: floor_gate::DEFAULT_ROLLOUT_PERCENT
                 quic_ignore_crash_breaker: None,
+                join_gate: None,
+                join_gate_credential: None,
             },
             ws_api: WebsocketApiArgs {
                 // `None`, NOT an explicit address: this is the "operator said
@@ -1339,6 +1341,13 @@ impl ConfigArgs {
             if self.network_api.transport_quic.is_none() {
                 self.network_api.transport_quic = cfg.network_api.transport_quic.clone();
             }
+            // The gateway's join gate may live in `config.toml` (design §11.3);
+            // an explicit `--join-gate` still wins. A joiner credential is
+            // never read from the file (serde-skip): the application passes
+            // it on every start.
+            if self.network_api.join_gate.is_none() {
+                self.network_api.join_gate = cfg.network_api.join_gate.clone();
+            }
             // Merged whatever it holds, an unparsable value included, like
             // `transport-quic` above.
             if let Some(limit) = cfg.network_api.quic_max_paths.clone() {
@@ -2033,6 +2042,8 @@ impl ConfigArgs {
                     .network_api
                     .quic_ignore_crash_breaker
                     .unwrap_or(false),
+                join_gate: self.network_api.join_gate.clone(),
+                join_gate_credential: self.network_api.join_gate_credential.clone(),
                 skip_load_from_network: self.network_api.skip_load_from_network,
                 dropped_persisted_loopback: dropped_persisted_network_loopback,
                 ignored_empty_gateways_file,
@@ -4568,6 +4579,23 @@ pub struct NetworkArgs {
     )]
     pub quic_floor_gate_percent: Option<String>,
 
+    /// The join gate (`entei-freenet` fork, `docs/FREENET_SOCIAL_TIMELINE.md`
+    /// §11). Gateway side: the passphrase generations it admits, each
+    /// `"vN:<base64 of a 32-byte key>"`, first entry current and later ones in
+    /// grace. Absent or empty means no gate: every joiner is admitted as
+    /// before. Persisted in `config.toml` as `join-gate`; never the gateway's
+    /// secret beyond that file.
+    #[arg(long = "join-gate", value_name = "vN:BASE64")]
+    #[serde(rename = "join-gate", skip_serializing_if = "Option::is_none")]
+    pub join_gate: Option<Vec<String>>,
+
+    /// The join gate credential this node presents when joining its gateway
+    /// (joiner side): one `"vN:<base64 of a 32-byte key>"`. Passed by the
+    /// embedding application on every start; never persisted.
+    #[arg(long = "join-gate-credential", hide = true)]
+    #[serde(skip)]
+    pub join_gate_credential: Option<String>,
+
     /// Run QUIC even when the crash-loop breaker would keep it off.
     ///
     /// After two short runs in a row that each panicked in QUIC code, a
@@ -4970,6 +4998,21 @@ pub struct NetworkApiConfig {
     )]
     pub quic_ignore_crash_breaker: bool,
 
+    /// The join gate (`entei-freenet` fork, `docs/FREENET_SOCIAL_TIMELINE.md`
+    /// §11): the passphrase generations this gateway admits, each
+    /// `"vN:<base64 of a 32-byte key>"` (first current, later ones in grace).
+    /// `None` or empty means no gate: every joiner is admitted as before.
+    /// Read by the transport through
+    /// [`NetworkApiConfig::join_gate_settings`].
+    #[serde(default, rename = "join-gate", skip_serializing_if = "Option::is_none")]
+    pub join_gate: Option<Vec<String>>,
+
+    /// The join gate credential this node presents when joining its gateway
+    /// (joiner side): one `"vN:<base64 of a 32-byte key>"`. Never persisted
+    /// (`serde(skip)`): the embedding application passes it on every start.
+    #[serde(skip)]
+    pub join_gate_credential: Option<String>,
+
     /// When true, this node is part of a local/test network and does not load
     /// gateways from the public remote index. Used to disable the relay-ready
     /// gate and other production-only features. The on-disk gateways.toml is
@@ -5003,6 +5046,47 @@ pub struct NetworkApiConfig {
 }
 
 impl NetworkApiConfig {
+    /// The join gate settings the transport is opened with (`entei-freenet`
+    /// fork, `docs/FREENET_SOCIAL_TIMELINE.md` §11).
+    ///
+    /// - Gateway side: `join-gate` entries, each `"vN:<base64 32-byte key>"`.
+    ///   Absent or empty: no gate (every joiner admitted). A malformed list
+    ///   fails closed (refuses every joiner) and is logged, so a typo in the
+    ///   gateway's config cannot quietly open it.
+    /// - Joiner side: `join-gate-credential`, one entry in the same form.
+    pub(crate) fn join_gate_settings(&self) -> crate::transport::join_gate::GateSettings {
+        use crate::transport::join_gate::{GateSettings, JoinGate, JoinGateCredential};
+        let gateway = match self.join_gate.as_deref() {
+            None | Some([]) => None,
+            Some(entries) => Some(Arc::new(match JoinGate::from_entries(entries) {
+                Ok(gate) => gate,
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        "Invalid join-gate configuration; the join gate refuses every joiner"
+                    );
+                    JoinGate::fail_closed()
+                }
+            })),
+        };
+        let credential = self.join_gate_credential.as_deref().and_then(|entry| {
+            match JoinGateCredential::parse(entry) {
+                Ok(credential) => Some(Arc::new(credential)),
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        "Invalid join-gate-credential; this node presents no join-gate proof"
+                    );
+                    None
+                }
+            }
+        });
+        GateSettings {
+            gateway,
+            credential,
+        }
+    }
+
     /// The `total-bandwidth-limit` the node applies (#6045):
     /// - `Some(0)` -> `None` (explicitly unlimited: builds no egress cap, no
     ///   global pool, and no per-connection share, and `bandwidth-limit`
@@ -5132,6 +5216,9 @@ impl NetworkApiConfig {
             } else {
                 0
             },
+            // The transport sets this when it binds (`bind_udp_listener`),
+            // from `UdpTransportConfig::join_gate`.
+            join_gate: Default::default(),
         })
     }
 
@@ -15370,6 +15457,10 @@ shutdown-drain-secs = 42
                 quic_data_percent: Some("35".to_string()),
                 quic_floor_gate_percent: Some("45".to_string()),
                 quic_ignore_crash_breaker: true,
+                join_gate: Some(vec![
+                    "v3:q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=".to_string(),
+                ]),
+                join_gate_credential: None, // serde-skip: never persisted
                 skip_load_from_network: true,
                 // serde-skip: a per-boot migration record, never persisted.
                 dropped_persisted_loopback: None,
@@ -15694,6 +15785,8 @@ shutdown-drain-secs = 42
             quic_data_percent,
             quic_floor_gate_percent,
             quic_ignore_crash_breaker,
+            join_gate,
+            join_gate_credential: _, // serde-skip: never read back from the file
             skip_load_from_network,
             dropped_persisted_loopback: _, // serde-skip: per-boot migration record
             ignored_empty_gateways_file: _, // serde-skip: per-boot warning record
@@ -15761,6 +15854,7 @@ shutdown-drain-secs = 42
             quic_ignore_crash_breaker, seed.network_api.quic_ignore_crash_breaker,
             "quic_ignore_crash_breaker"
         );
+        assert_eq!(join_gate, seed.network_api.join_gate, "join_gate");
         assert_eq!(
             transport_quic, seed.network_api.transport_quic,
             "transport_quic"

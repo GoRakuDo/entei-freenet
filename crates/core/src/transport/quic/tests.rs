@@ -350,6 +350,7 @@ pub(in crate::transport::quic) fn settings() -> QuicSettings {
         hello_version: None,
         link_quality: None,
         floor_gate_percent: 0,
+        join_gate: Default::default(),
     }
 }
 
@@ -2894,6 +2895,7 @@ fn the_initial_window_is_the_floor_for_the_memory() {
             hello_version: None,
             link_quality: None,
             floor_gate_percent: 0,
+            join_gate: Default::default(),
         }
         .window_bytes()
     };
@@ -2914,6 +2916,7 @@ fn the_initial_window_is_the_floor_for_the_memory() {
             hello_version: None,
             link_quality: None,
             floor_gate_percent: 0,
+            join_gate: Default::default(),
         }
         .initial_receive_window()
     };
@@ -2947,6 +2950,7 @@ fn windows_never_exceed_the_reassembly_allowance() {
                 hello_version: None,
                 link_quality: None,
                 floor_gate_percent: 0,
+                join_gate: Default::default(),
             };
             let window = settings.window_bytes();
             assert!(window <= CAP, "{memory_limit} B: window {window} > {CAP}");
@@ -4023,6 +4027,10 @@ fn close_codes_reach_the_peer() {
             QuicCloseCode::HelloRefused => QuicErrorKind::Refused {
                 reason: QuicRefusal::HelloRefused,
             },
+            // A join gate refusal ends the connection on the generic path;
+            // the native Hello exchange reads it as `HelloFailure::JoinRefused`
+            // before this mapping (`exchange::peer_close`).
+            QuicCloseCode::JoinRefused => QuicErrorKind::ConnectionLost,
         };
         let mut sent_by_a = Vec::new();
         let mut sent_by_b = Vec::new();
@@ -7772,13 +7780,40 @@ fn a_gateway_hello_lost_at_first_is_retransmitted_before_the_join_closes() {
                     crate::transport::connection_handler::native_version::OWN,
                 );
                 let (hello, ()) = tokio::join!(
-                    super::native::exchange::exchange(
-                        &connection,
-                        &own,
-                        true,
-                        &time,
-                        Duration::from_secs(8),
-                    ),
+                    async {
+                        let exchanged = super::native::exchange::exchange_with_tlvs(
+                            &connection,
+                            &own,
+                            &[],
+                            true,
+                            &time,
+                            Duration::from_secs(8),
+                            false,
+                        )
+                        .await
+                        .map(|(peer, _)| peer);
+                        // The gateway follows its Hello with the join gate's
+                        // accept byte (whether or not it has a gate). Read it
+                        // so the gateway's send is acknowledged before this
+                        // client lets the connection go.
+                        if exchanged.is_ok() {
+                            let mut stream = connection
+                                .inner()
+                                .accept_uni()
+                                .await
+                                .expect("the gate-accept stream");
+                            let mut byte = [0u8; 1];
+                            stream
+                                .read_exact(&mut byte)
+                                .await
+                                .expect("the gate-accept byte");
+                            assert_eq!(
+                                byte[0],
+                                crate::transport::join_gate::GATE_ACCEPTED
+                            );
+                        }
+                        exchanged
+                    },
                     heal
                 );
                 hello
@@ -9442,5 +9477,272 @@ mod tests {
     assert_eq!(
         unbiased_selects("g.rs", "#[cfg(test)]\nmod t {\n    fn x() {}\n"),
         (0, vec!["g.rs:1 (test-only item never closes)".to_string()])
+    );
+}
+
+// ---- Join gate (`entei-freenet` fork, `docs/FREENET_SOCIAL_TIMELINE.md` §11) ----
+
+/// Settings carrying a join gate: both endpoints of a pair get the same
+/// settings, so the joiner reads the credential and the gateway the gate.
+fn settings_with_join_gate(
+    gate: Option<crate::transport::join_gate::JoinGate>,
+    credential: Option<crate::transport::join_gate::JoinGateCredential>,
+) -> QuicSettings {
+    use crate::transport::join_gate::GateSettings;
+    QuicSettings {
+        join_gate: GateSettings {
+            gateway: gate.map(Arc::new),
+            credential: credential.map(Arc::new),
+        },
+        ..settings()
+    }
+}
+
+fn join_gate_credential(generation: u16, key: [u8; 32]) -> crate::transport::join_gate::JoinGateCredential {
+    crate::transport::join_gate::JoinGateCredential { generation, key }
+}
+
+fn join_gate_enabled(entries: &[(u16, [u8; 32])]) -> crate::transport::join_gate::JoinGate {
+    crate::transport::join_gate::JoinGate::Enabled {
+        entries: entries.to_vec(),
+    }
+}
+
+/// One gateway join over QUIC native admission (`join_native` at the joiner,
+/// `establish_gateway_join` at the gateway) with `settings` on both endpoints:
+/// what each side made of it.
+fn native_join_with_gate(
+    network: &'static str,
+    settings: QuicSettings,
+) -> (
+    Result<
+        super::native::setup::NativeConnection,
+        super::native::setup::NativeSetupError,
+    >,
+    Result<
+        super::upgrade::driver::GatewayJoined,
+        crate::transport::metrics::GatewayAdmission,
+    >,
+) {
+    use super::native::punch::PunchBudget;
+    use super::native::setup::{NativePeer, join_native};
+    use super::upgrade::driver::establish_gateway_join;
+    let out = Arc::new(Mutex::new(None));
+    let slot = out.clone();
+    bounded(move || async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(network, net.addr(1), net.addr(2), None, settings).await;
+        let (joiner, gateway, gateway_addr) = (pair.a.clone(), pair.b.clone(), pair.b_addr);
+        let key = pair.b_keys.public().clone();
+        assert!(enable_admission(&gateway, pair.time.clone()));
+        let time = pair.time.clone();
+        let (joined, admitted) = drive(&pair.time, Duration::from_secs(60), async move {
+            let client = async {
+                let budget = PunchBudget::default();
+                let peer = NativePeer {
+                    addr: gateway_addr,
+                    key: &key,
+                    is_gateway: false,
+                };
+                let deadline = time.now() + Duration::from_secs(20);
+                join_native(&joiner, &budget, peer, 0, &time, deadline).await
+            };
+            let server = async {
+                match gateway.accept_attempt().await {
+                    Some(super::EndpointAttempt::Joiner(joiner)) => {
+                        establish_gateway_join(joiner, &time).await
+                    }
+                    Some(super::EndpointAttempt::Allowed(_)) | None => {
+                        panic!("an admitted joiner")
+                    }
+                }
+            };
+            tokio::join!(client, server)
+        })
+        .await;
+        *slot.lock().unwrap() = Some((joined, admitted));
+    });
+    let result = out.lock().unwrap().take();
+    result.expect("the join ran")
+}
+
+const GATE_KEY: [u8; 32] = [0x37; 32];
+const GATE_OLD_KEY: [u8; 32] = [0x59; 32];
+
+/// A joiner holding the current generation of the gateway's passphrase is
+/// admitted over QUIC native admission.
+#[test]
+fn a_join_gate_admits_a_joiner_with_the_current_generation() {
+    let settings = settings_with_join_gate(
+        Some(join_gate_enabled(&[(3, GATE_KEY)])),
+        Some(join_gate_credential(3, GATE_KEY)),
+    );
+    let (joined, admitted) = native_join_with_gate("quic-gate-current", settings);
+    let joined = joined.expect("the joiner's native join");
+    assert_eq!(
+        joined.peer.hello.protoc_version,
+        crate::transport::connection_handler::native_version::OWN
+    );
+    admitted.expect("the gateway's join");
+}
+
+/// A joiner on an older generation the gateway still allows is admitted, so a
+/// release can roll out before the old passphrase is dropped.
+#[test]
+fn a_join_gate_admits_a_joiner_on_an_allowed_older_generation() {
+    let settings = settings_with_join_gate(
+        Some(join_gate_enabled(&[(3, GATE_KEY), (2, GATE_OLD_KEY)])),
+        Some(join_gate_credential(2, GATE_OLD_KEY)),
+    );
+    let (joined, admitted) = native_join_with_gate("quic-gate-old-generation", settings);
+    joined.expect("the joiner's native join");
+    admitted.expect("the gateway's join");
+}
+
+/// A joiner naming a generation the gateway does not allow is closed with
+/// `JOIN_REFUSED`, on both ends, and never handed to the node.
+#[test]
+fn a_join_gate_refuses_an_unknown_generation_with_join_refused() {
+    use crate::transport::metrics::GatewayAdmission;
+    let settings = settings_with_join_gate(
+        Some(join_gate_enabled(&[(3, GATE_KEY)])),
+        Some(join_gate_credential(4, GATE_KEY)),
+    );
+    let (joined, admitted) = native_join_with_gate("quic-gate-unknown-generation", settings);
+    assert_eq!(
+        admitted.err(),
+        Some(GatewayAdmission::JoinRefused),
+        "the gateway refuses and never hands the join to the node"
+    );
+    let error = joined.expect_err("the joiner's join must fail");
+    assert!(
+        matches!(
+            error,
+            super::native::setup::NativeSetupError::Hello(
+                super::native::exchange::HelloFailure::JoinRefused
+            )
+        ),
+        "the joiner sees JOIN_REFUSED, got {error:?}"
+    );
+}
+
+/// A joiner with the right generation but the wrong passphrase key is closed
+/// with `JOIN_REFUSED`.
+#[test]
+fn a_join_gate_refuses_a_wrong_key_with_join_refused() {
+    use crate::transport::metrics::GatewayAdmission;
+    let settings = settings_with_join_gate(
+        Some(join_gate_enabled(&[(3, GATE_KEY)])),
+        Some(join_gate_credential(3, GATE_OLD_KEY)),
+    );
+    let (joined, admitted) = native_join_with_gate("quic-gate-wrong-key", settings);
+    assert_eq!(admitted.err(), Some(GatewayAdmission::JoinRefused));
+    let error = joined.expect_err("the joiner's join must fail");
+    assert!(
+        matches!(
+            error,
+            super::native::setup::NativeSetupError::Hello(
+                super::native::exchange::HelloFailure::JoinRefused
+            )
+        ),
+        "the joiner sees JOIN_REFUSED, got {error:?}"
+    );
+}
+
+/// A joiner that presents no passphrase at all (a vanilla node) is refused by
+/// a gated gateway with `JOIN_REFUSED`.
+#[test]
+fn a_join_gate_refuses_a_joiner_with_no_passphrase_with_join_refused() {
+    use crate::transport::metrics::GatewayAdmission;
+    let settings = settings_with_join_gate(Some(join_gate_enabled(&[(3, GATE_KEY)])), None);
+    let (joined, admitted) = native_join_with_gate("quic-gate-missing-proof", settings);
+    assert_eq!(admitted.err(), Some(GatewayAdmission::JoinRefused));
+    let error = joined.expect_err("the joiner's join must fail");
+    assert!(
+        matches!(
+            error,
+            super::native::setup::NativeSetupError::Hello(
+                super::native::exchange::HelloFailure::JoinRefused
+            )
+        ),
+        "the joiner sees JOIN_REFUSED, got {error:?}"
+    );
+}
+
+/// A gateway with no gate configured (`join_gate` empty/absent) admits a
+/// joiner that presents nothing, as before the gate existed.
+#[test]
+fn a_gateway_without_a_join_gate_admits_a_joiner_with_no_passphrase() {
+    let settings = settings_with_join_gate(None, None);
+    let (joined, admitted) = native_join_with_gate("quic-gate-disabled", settings);
+    joined.expect("the joiner's native join");
+    admitted.expect("the gateway's join");
+}
+
+/// A gateway with no gate configured also admits a joiner that does carry a
+/// passphrase (the gate-accept reply still arrives, the proof is ignored).
+#[test]
+fn a_gateway_without_a_join_gate_admits_a_joiner_carrying_a_passphrase() {
+    let settings = settings_with_join_gate(None, Some(join_gate_credential(3, GATE_KEY)));
+    let (joined, admitted) = native_join_with_gate("quic-gate-disabled-with-credential", settings);
+    joined.expect("the joiner's native join");
+    admitted.expect("the gateway's join");
+}
+
+/// The QUIC join-gate transcript is the connection's TLS exporter: both ends
+/// of one connection agree on it, two connections differ, and a proof made
+/// for one connection does not verify on another (a replay across sessions).
+#[test]
+fn a_quic_join_gate_proof_does_not_replay_across_sessions() {
+    use crate::transport::join_gate as gate;
+    let session = |network: &'static str| {
+        let transcripts = Arc::new(Mutex::new(None));
+        let slot = transcripts.clone();
+        bounded(move || async move {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair(network, net.addr(1), net.addr(2), None).await;
+            assert!(enable_admission(&pair.b, pair.time.clone()));
+            let (client, server) = native_dial_to_gateway(
+                &pair.time,
+                &pair.a,
+                &pair.b,
+                pair.b_addr,
+                pair.b_keys.public(),
+                Duration::from_secs(30),
+            )
+            .await;
+            let client = client.expect("the client connects");
+            let server = server
+                .expect("an admitted joiner")
+                .expect("the handshake proves a key");
+            let t_client = gate::quic_transcript(client.inner()).expect("an exporter value");
+            let t_server = gate::quic_transcript(server.inner()).expect("an exporter value");
+            assert_eq!(
+                t_client, t_server,
+                "both ends of one connection derive the same transcript"
+            );
+            *slot.lock().unwrap() = Some((t_client, pair.b_keys.public().clone()));
+        });
+        let out = transcripts.lock().unwrap().take();
+        out.expect("the session ran")
+    };
+    let (t1, gateway_key) = session("quic-gate-transcript-1");
+    let (t2, _) = session("quic-gate-transcript-2");
+    assert_ne!(
+        t1, t2,
+        "premise: two sessions have two transcripts"
+    );
+    let gate = join_gate_enabled(&[(3, GATE_KEY)]);
+    let proof = join_gate_credential(3, GATE_KEY).proof(&t1, gateway_key.as_bytes());
+    assert_eq!(
+        gate.verify(Some(proof), &t1, gateway_key.as_bytes()),
+        Ok(3)
+    );
+    assert_eq!(
+        gate.verify(Some(proof), &t2, gateway_key.as_bytes()),
+        Err(gate::GateRefusal::BadTag(3)),
+        "a proof captured from another session must not replay"
     );
 }

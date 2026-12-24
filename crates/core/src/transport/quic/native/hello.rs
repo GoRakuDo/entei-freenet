@@ -156,6 +156,16 @@ impl Hello {
     /// Decode a whole `Hello`: exactly `total_len` bytes. TLVs of any type
     /// are checked for length and skipped; none is defined yet.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, HelloError> {
+        Self::decode_with_tlvs(bytes).map(|(hello, _)| hello)
+    }
+
+    /// [`Self::decode`], also returning the TLV tail as `(type, value)`: the
+    /// join gate's proof rides there
+    /// (`crate::transport::join_gate::GATE_TLV_TYPE`). Unknown TLVs stay
+    /// ignored by every reader that does not ask for them.
+    pub(crate) fn decode_with_tlvs(
+        bytes: &[u8],
+    ) -> Result<(Self, Vec<(u8, Vec<u8>)>), HelloError> {
         let prefix: &[u8; HELLO_PREFIX_LEN] = bytes
             .get(..HELLO_PREFIX_LEN)
             .and_then(|p| p.try_into().ok())
@@ -186,18 +196,27 @@ impl Hello {
         };
         let port = u16::from_be_bytes(take(2)?.try_into().map_err(|_| HelloError::TooShort)?);
         let mut rest = &bytes[at..];
+        let mut tlvs = Vec::new();
         while !rest.is_empty() {
             let header = rest.get(..TLV_HEADER_LEN).ok_or(HelloError::TruncatedTlv)?;
+            let kind = header[0];
             let len = usize::from(u16::from_be_bytes([header[1], header[2]]));
+            let value = rest
+                .get(TLV_HEADER_LEN..TLV_HEADER_LEN + len)
+                .ok_or(HelloError::TruncatedTlv)?;
+            tlvs.push((kind, value.to_vec()));
             rest = rest
                 .get(TLV_HEADER_LEN + len..)
                 .ok_or(HelloError::TruncatedTlv)?;
         }
-        Ok(Self {
-            protoc_version,
-            caps,
-            observed: SocketAddr::new(ip, port),
-        })
+        Ok((
+            Self {
+                protoc_version,
+                caps,
+                observed: SocketAddr::new(ip, port),
+            },
+            tlvs,
+        ))
     }
 }
 

@@ -704,6 +704,11 @@ pub(crate) struct QuicSettings {
     /// Cubic in place of the loss gate (`recycle::floor_selected`), from
     /// `quic-floor-gate-percent`. 0 runs the loss gate on every connection.
     pub floor_gate_percent: u8,
+    /// The join gate (`entei-freenet` fork, design §11): a gateway's allowed
+    /// passphrase generations and a joiner's passphrase. Default (no gate, no
+    /// credential) leaves every join as it was. Set by the transport when it
+    /// binds (`bind_udp_listener`), from `UdpTransportConfig::join_gate`.
+    pub join_gate: crate::transport::join_gate::GateSettings,
 }
 
 impl QuicSettings {

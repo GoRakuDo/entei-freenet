@@ -66,6 +66,7 @@ fn settings() -> QuicSettings {
         hello_version: None,
         link_quality: None,
         floor_gate_percent: 0,
+        join_gate: Default::default(),
     }
 }
 
@@ -1194,6 +1195,7 @@ fn an_unordered_reader_leaves_quinn_within_the_window_charge() {
             hello_version: None,
             link_quality: None,
             floor_gate_percent: 0,
+            join_gate: Default::default(),
         };
         let w = window as usize;
         for len in [444, 470] {

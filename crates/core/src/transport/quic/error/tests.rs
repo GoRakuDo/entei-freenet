@@ -620,6 +620,8 @@ fn close_codes_have_fixed_distinct_wire_values() {
         (QuicCloseCode::OverBudget, 8),
         (QuicCloseCode::VersionIncompatible, 9),
         (QuicCloseCode::HelloRefused, 10),
+        // entei-freenet fork, design §11: the join gate's refusal.
+        (QuicCloseCode::JoinRefused, 11),
     ];
     assert_eq!(expected.len(), QuicCloseCode::COUNT);
     for (code, wire) in expected {
@@ -627,7 +629,7 @@ fn close_codes_have_fixed_distinct_wire_values() {
         assert_eq!(QuicCloseCode::from_code(u64::from(wire)), Some(code));
         assert!(!code.reason().is_empty());
     }
-    for unknown in [11_u64, 0x0f, 0x11, 0x21, u64::from(u32::MAX)] {
+    for unknown in [12_u64, 0x0f, 0x11, 0x21, u64::from(u32::MAX)] {
         assert_eq!(QuicCloseCode::from_code(unknown), None, "{unknown:#x}");
     }
 }

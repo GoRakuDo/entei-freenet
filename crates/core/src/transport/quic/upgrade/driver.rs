@@ -140,6 +140,8 @@ pub(in crate::transport::quic) async fn establish_gateway_join<T: TimeSource>(
         return Err(GatewayAdmission::HandshakeFailed);
     }
     let hello_version = joiner.hello_version();
+    let gate_settings = joiner.join_gate().clone();
+    let local_public = joiner.local_public().clone();
     let Some(established) = clock.timeout(window, joiner.establish()).await else {
         return Err(GatewayAdmission::HandshakeFailed);
     };
@@ -160,25 +162,92 @@ pub(in crate::transport::quic) async fn establish_gateway_join<T: TimeSource>(
         hello_version,
     );
     let left = NATIVE_JOIN_WINDOW.saturating_sub(clock.now().saturating_sub(start));
-    match crate::transport::quic::native::exchange::exchange_confirmed(
+    let (peer, peer_tlvs) = match crate::transport::quic::native::exchange::exchange_with_tlvs(
         &connection,
         &own,
+        &[],
         false,
         clock,
         left,
+        true,
     )
     .await
     {
-        Ok(peer) => Ok(GatewayJoined {
-            connection,
-            version: peer.version,
-            charge,
-        }),
+        Ok((peer, tlvs)) => (peer, tlvs),
         Err(error) => {
             tracing::debug!(%error, "An admitted native join's Hello exchange failed");
-            Err(GatewayAdmission::HelloFailed)
+            return Err(GatewayAdmission::HelloFailed);
+        }
+    };
+    // The join gate (entei-freenet fork, design §11): a gateway with a gate
+    // configured admits only joiners that prove a passphrase of an allowed
+    // generation, in the Hello's TLV tail. A refused joiner is closed with
+    // `JOIN_REFUSED`, apart from `VERSION_INCOMPATIBLE`.
+    if let Some(gate) = gate_settings.gateway.as_deref() {
+        if gate.is_enabled() {
+            use crate::transport::join_gate as gate_mod;
+            let proof = gate_mod::proof_from_tlvs(&peer_tlvs);
+            let verdict = match gate_mod::quic_transcript(connection.inner()) {
+                Some(transcript) => gate.verify(
+                    proof,
+                    &transcript,
+                    local_public.as_bytes(),
+                ),
+                // No exporter value: cannot verify, so fail closed.
+                None => Err(gate_mod::GateRefusal::MissingProof),
+            };
+            match verdict {
+                Ok(generation) => gate_mod::record_accepted(generation, "quic"),
+                Err(refusal) => {
+                    gate_mod::record_refused(&refusal, "quic");
+                    connection
+                        .closer()
+                        .close_with_reason(crate::transport::metrics::QuicCloseCode::JoinRefused, b"join refused");
+                    return Err(GatewayAdmission::JoinRefused);
+                }
+            }
         }
     }
+    // Tell the joiner the gate (if any) accepted it: one byte on a stream
+    // this gateway opens. A joiner that sent a proof waits for it, so a
+    // refusal is learned before the connection is used.
+    let left = NATIVE_JOIN_WINDOW.saturating_sub(clock.now().saturating_sub(start));
+    if !send_gate_accepted(&connection, clock, left).await {
+        tracing::debug!("An admitted native join did not take the join-gate reply");
+        return Err(GatewayAdmission::HelloFailed);
+    }
+    Ok(GatewayJoined {
+        connection,
+        version: peer.version,
+        charge,
+    })
+}
+
+/// Send the join gate's accept byte (`join_gate::GATE_ACCEPTED`) on a
+/// unidirectional stream `connection` opens, within `limit` on `clock`.
+async fn send_gate_accepted<T: TimeSource>(
+    connection: &QuicConnection,
+    clock: &T,
+    limit: Duration,
+) -> bool {
+    let sender = connection.inner().clone();
+    let write = async move {
+        let mut stream = sender.open_uni().await.map_err(|e| e.to_string())?;
+        stream
+            .write_all(&[crate::transport::join_gate::GATE_ACCEPTED])
+            .await
+            .map_err(|e| e.to_string())?;
+        stream.finish().map_err(|e| e.to_string())?;
+        // Wait until the joiner has acknowledged the byte before returning:
+        // the caller may close the connection at once (as the test-only
+        // `join_gateway` does), and a close stops retransmission, so without
+        // the acknowledgement the byte could be lost on the wire.
+        match stream.stopped().await.map_err(|e| e.to_string())? {
+            None => Ok(()),
+            Some(code) => Err(format!("the peer stopped the join-gate stream with {code}")),
+        }
+    };
+    matches!(clock.timeout(limit, write).await, Some(Ok(())))
 }
 
 /// [`establish_gateway_join`], closing a completed join at once and counting

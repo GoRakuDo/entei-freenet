@@ -2279,7 +2279,10 @@ mod tests {
                 | SymmetricMessagePayload::NoOp
                 | SymmetricMessagePayload::Ping { .. }
                 | SymmetricMessagePayload::Pong { .. }
-                | SymmetricMessagePayload::Upgrade(_) => panic!("Expected stream fragment"),
+                | SymmetricMessagePayload::Upgrade(_)
+                | SymmetricMessagePayload::JoinGateProof { .. } => {
+                    panic!("Expected stream fragment")
+                }
             }
         }
 

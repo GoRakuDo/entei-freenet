@@ -91,9 +91,15 @@ pub(crate) mod close_code {
     /// The peer's `Hello` on a native connection was malformed or larger
     /// than `HELLO_MAX`. Sent only on native connections.
     pub(crate) const HELLO_REFUSED: u32 = 0x0A;
+    /// The gateway's join gate refused a joiner's passphrase proof (entei
+    /// fork, `docs/FREENET_SOCIAL_TIMELINE.md` §11). Sent only by a gateway
+    /// to a joiner, after the joiner's `Hello` (native) or the joiner's
+    /// handshake-completion packet (UDP). A node that does not know it reads
+    /// it as an ordinary connection loss.
+    pub(crate) const JOIN_REFUSED: u32 = 0x0B;
     /// Every close code, for the range and duplicate checks. A source-scrape
     /// test checks that each `const` in this module is listed.
-    pub(crate) const ALL: [u32; 11] = [
+    pub(crate) const ALL: [u32; 12] = [
         NODE_DROPPED_PEER,
         DOWNGRADE,
         IDENTITY_MISMATCH,
@@ -105,6 +111,7 @@ pub(crate) mod close_code {
         OVER_BUDGET,
         VERSION_INCOMPATIBLE,
         HELLO_REFUSED,
+        JOIN_REFUSED,
     ];
 }
 
@@ -119,7 +126,7 @@ const _: () = {
     let reset = reset_code::ALL;
     // No code is used twice, within or across the namespaces.
     let all_len = close.len() + stop.len() + reset.len();
-    let mut all = [0u32; 11 + 9 + 2];
+    let mut all = [0u32; 12 + 9 + 2];
     assert!(all.len() == all_len, "update the combined length");
     let mut n = 0;
     let mut i = 0;
@@ -187,6 +194,7 @@ impl QuicCloseCode {
             Self::OverBudget => close_code::OVER_BUDGET,
             Self::VersionIncompatible => close_code::VERSION_INCOMPATIBLE,
             Self::HelloRefused => close_code::HELLO_REFUSED,
+            Self::JoinRefused => close_code::JOIN_REFUSED,
         }
     }
 
@@ -211,6 +219,7 @@ impl QuicCloseCode {
             Self::OverBudget => b"over budget",
             Self::VersionIncompatible => b"version incompatible",
             Self::HelloRefused => b"hello refused",
+            Self::JoinRefused => b"join refused",
         }
     }
 }
@@ -375,6 +384,11 @@ impl From<quinn::ConnectionError> for QuicErrorKind {
                     Some(QuicCloseCode::HelloRefused) => Self::Refused {
                         reason: QuicRefusal::HelloRefused,
                     },
+                    // The join gate's refusal ends the connection; the native
+                    // Hello exchange reads it first as `HelloFailure::JoinRefused`
+                    // (`exchange::peer_close`), so this generic path only
+                    // records the loss.
+                    Some(QuicCloseCode::JoinRefused) => Self::ConnectionLost,
                     // A code a newer peer added still ends the connection.
                     Some(QuicCloseCode::NodeDroppedPeer) | None => Self::ConnectionLost,
                 }

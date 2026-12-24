@@ -50,6 +50,10 @@ pub(crate) enum HelloFailure {
     /// The peer closed with `HELLO_REFUSED`.
     #[error("the peer refused this node's Hello")]
     PeerRefusedHello,
+    /// The peer closed with `JOIN_REFUSED`: the gateway's join gate refused
+    /// this joiner's proof (`crate::transport::join_gate`).
+    #[error("the peer's join gate refused this node")]
+    JoinRefused,
     /// The connection ended or a stream failed for another reason.
     #[error("the connection ended during the Hello exchange: {0}")]
     ConnectionLost(String),
@@ -57,7 +61,7 @@ pub(crate) enum HelloFailure {
 
 /// What reading the peer's `Hello` stream gave.
 enum Read {
-    Hello(Hello),
+    Hello(Hello, Vec<(u8, Vec<u8>)>),
     Malformed(HelloError),
     Lost(String),
 }
@@ -76,34 +80,59 @@ pub(crate) async fn exchange<T: TimeSource>(
     clock: &T,
     limit: Duration,
 ) -> Result<PeerHello, HelloFailure> {
-    exchange_inner(connection, own, peer_is_gateway, clock, limit, false).await
+    exchange_inner(connection, own, &[], peer_is_gateway, clock, limit, false)
+        .await
+        .map(|(peer, _)| peer)
 }
 
-/// [`exchange`] that also waits, within `limit`, until the peer has
+/// [`exchange`] with TLVs: sends `own_tlvs` in this node's `Hello` (the join
+/// gate's proof rides there) and returns the peer's `Hello` together with
+/// the TLVs the peer sent.
+///
+/// With `confirm_delivery`, also waits, within `limit`, until the peer has
 /// acknowledged all of `own`. For a caller that closes the connection as
 /// soon as the exchange returns: a close stops retransmission, so without
 /// the acknowledgement a delayed or lost `Hello` would never arrive.
-pub(crate) async fn exchange_confirmed<T: TimeSource>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn exchange_with_tlvs<T: TimeSource>(
     connection: &QuicConnection,
     own: &Hello,
+    own_tlvs: &[(u8, &[u8])],
     peer_is_gateway: bool,
     clock: &T,
     limit: Duration,
-) -> Result<PeerHello, HelloFailure> {
-    exchange_inner(connection, own, peer_is_gateway, clock, limit, true).await
+    confirm_delivery: bool,
+) -> Result<(PeerHello, Vec<(u8, Vec<u8>)>), HelloFailure> {
+    exchange_inner(
+        connection,
+        own,
+        own_tlvs,
+        peer_is_gateway,
+        clock,
+        limit,
+        confirm_delivery,
+    )
+    .await
 }
 
 async fn exchange_inner<T: TimeSource>(
     connection: &QuicConnection,
     own: &Hello,
+    own_tlvs: &[(u8, &[u8])],
     peer_is_gateway: bool,
     clock: &T,
     limit: Duration,
     confirm_delivery: bool,
-) -> Result<PeerHello, HelloFailure> {
+) -> Result<(PeerHello, Vec<(u8, Vec<u8>)>), HelloFailure> {
     let sender = connection.inner().clone();
     let reader = connection.inner().clone();
-    let bytes = own.encode();
+    let bytes = match own.encode_with_tlvs(own_tlvs) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            connection.close(QuicCloseCode::HelloRefused);
+            return Err(HelloFailure::Refused(error));
+        }
+    };
     let send = async move {
         let mut stream = sender.open_uni().await.map_err(|e| e.to_string())?;
         stream.write_all(&bytes).await.map_err(|e| e.to_string())?;
@@ -149,8 +178,8 @@ async fn exchange_inner<T: TimeSource>(
         };
         let mut whole = prefix.to_vec();
         whole.extend_from_slice(&rest);
-        match Hello::decode(&whole) {
-            Ok(hello) => Read::Hello(hello),
+        match Hello::decode_with_tlvs(&whole) {
+            Ok((hello, tlvs)) => Read::Hello(hello, tlvs),
             Err(error) => Read::Malformed(error),
         }
     };
@@ -163,8 +192,8 @@ async fn exchange_inner<T: TimeSource>(
             connection.close(QuicCloseCode::HelloRefused);
             return Err(HelloFailure::Refused(error));
         }
-        Read::Hello(hello) => match native_version::check(&hello.protoc_version) {
-            Ok(version) => Ok(PeerHello { hello, version }),
+        Read::Hello(hello, tlvs) => match native_version::check(&hello.protoc_version) {
+            Ok(version) => Ok((PeerHello { hello, version }, tlvs)),
             Err(reason) => {
                 connection
                     .closer()
@@ -186,7 +215,7 @@ async fn exchange_inner<T: TimeSource>(
 /// The failure a peer's close names, if it closed with one of the native
 /// setup codes; a gateway's `VERSION_INCOMPATIBLE` is handed to the version
 /// rules.
-fn peer_close(connection: &QuicConnection, peer_is_gateway: bool) -> Option<HelloFailure> {
+pub(super) fn peer_close(connection: &QuicConnection, peer_is_gateway: bool) -> Option<HelloFailure> {
     let quinn::ConnectionError::ApplicationClosed(close) = connection.inner().close_reason()?
     else {
         return None;
@@ -197,6 +226,7 @@ fn peer_close(connection: &QuicConnection, peer_is_gateway: bool) -> Option<Hell
             Some(HelloFailure::RejectedVersion)
         }
         QuicCloseCode::HelloRefused => Some(HelloFailure::PeerRefusedHello),
+        QuicCloseCode::JoinRefused => Some(HelloFailure::JoinRefused),
         QuicCloseCode::NodeDroppedPeer
         | QuicCloseCode::Downgrade
         | QuicCloseCode::IdentityMismatch

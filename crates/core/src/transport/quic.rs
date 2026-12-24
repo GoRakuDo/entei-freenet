@@ -268,6 +268,13 @@ pub(crate) struct EndpointCore {
     /// The version bytes this node's native Hello advertises
     /// (`QuicSettings::hello_version`, `native_version::OWN` when unset).
     hello_version: [u8; 8],
+    /// This node's transport public key, which a joiner's join-gate proof is
+    /// bound to (`crate::transport::join_gate`).
+    local_public: TransportPublicKey,
+    /// The join gate (`entei-freenet` fork, design §11): a gateway's allowed
+    /// passphrase generations and a joiner's passphrase, from
+    /// `QuicSettings::join_gate`.
+    join_gate: crate::transport::join_gate::GateSettings,
     /// Test hooks that inject faults into quinn's drivers.
     #[cfg(any(test, feature = "testing"))]
     faults: Arc<socket::SocketFaults>,
@@ -513,6 +520,11 @@ impl EndpointCore {
     /// intro packet advertises (`QuicSettings::hello_version`).
     pub(crate) fn hello_version(&self) -> [u8; 8] {
         self.hello_version
+    }
+
+    /// The join gate settings (`QuicSettings::join_gate`).
+    pub(crate) fn join_gate(&self) -> &crate::transport::join_gate::GateSettings {
+        &self.join_gate
     }
 
     /// The node's buffer budget, which sets each data path's windows.
@@ -804,6 +816,8 @@ impl QuicEndpoint {
                 hello_version: settings
                     .hello_version
                     .unwrap_or(super::connection_handler::native_version::OWN),
+                local_public: keypair.public().clone(),
+                join_gate: settings.join_gate.clone(),
                 #[cfg(any(test, feature = "testing"))]
                 faults: faults.unwrap_or_default(),
                 #[cfg(any(test, feature = "testing"))]
@@ -1358,6 +1372,8 @@ impl EndpointCore {
             health: self.health.clone(),
             cap_holds: Arc::new(self.cap_holds.like()),
             hello_version: self.hello_version,
+            local_public: self.local_public.clone(),
+            join_gate: self.join_gate.clone(),
         })
     }
 }
@@ -1447,6 +1463,11 @@ pub(crate) struct JoinerIncoming {
     /// The version the gateway's Hello advertises to the joiner
     /// ([`EndpointCore::hello_version`]).
     hello_version: [u8; 8],
+    /// The gateway's transport public key, which the joiner's join-gate
+    /// proof is bound to.
+    local_public: TransportPublicKey,
+    /// The gateway's join gate (`EndpointCore::join_gate`).
+    join_gate: crate::transport::join_gate::GateSettings,
 }
 
 /// What an admitted, unpromoted native joiner holds, from its admission until
@@ -1505,6 +1526,16 @@ impl JoinerIncoming {
     /// ([`EndpointCore::hello_version`]).
     pub(crate) fn hello_version(&self) -> [u8; 8] {
         self.hello_version
+    }
+
+    /// The gateway's transport public key (the join-gate proof binds to it).
+    pub(crate) fn local_public(&self) -> &TransportPublicKey {
+        &self.local_public
+    }
+
+    /// The gateway's join gate settings.
+    pub(crate) fn join_gate(&self) -> &crate::transport::join_gate::GateSettings {
+        &self.join_gate
     }
 
     /// Record when the join was queued, on the clock `establish_gateway_join` runs on,

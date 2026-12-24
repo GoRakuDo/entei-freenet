@@ -412,6 +412,7 @@ pub async fn create_connection_handler<S: Socket>(
             advertised_version_override: None,
             task_registrar: None,
             link_quality: None,
+            join_gate: Default::default(),
         },
     )
     .await
@@ -457,6 +458,10 @@ pub(crate) struct UdpTransportConfig {
     /// accept loop) with the node's background-task monitor. The node
     /// passes one; `None` (tools and tests) starts no accept loop.
     pub(crate) task_registrar: Option<crate::node::background_task_monitor::LateRegistrar>,
+    /// The join gate (`entei-freenet` fork, design §11): a gateway's allowed
+    /// passphrase generations and a joiner's passphrase. Default (no gate, no
+    /// credential) leaves every join as it was.
+    pub(crate) join_gate: crate::transport::join_gate::GateSettings,
 }
 
 pub(super) type UdpListenerParts<S> = (
@@ -542,6 +547,8 @@ pub(super) async fn bind_udp_listener<S: Socket>(
                 .advertised_version_override
                 .map(version_cmp::encode_version),
             link_quality: config.link_quality.clone(),
+            // The join gate is set here so both transports carry the same one.
+            join_gate: config.join_gate.clone(),
             rate_limit: super::quic::config::QuicRateLimit::new(
                 config.bandwidth_limit,
                 config.global_bandwidth.clone(),
@@ -1619,6 +1626,7 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             quic_policy,
             advertised_version_override,
             task_registrar,
+            join_gate,
         } = config;
         let (conn_handler_sender, conn_handler_receiver) = mpsc::channel(100);
         let (new_connection_sender, new_connection_notifier) =
@@ -1747,6 +1755,7 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             bandwidth_limit,
             global_bandwidth,
             ledbat_min_ssthresh,
+            join_gate,
             recent_traversal_failures: RecentTraversalFailures::default(),
             // In simulation the admission ramp must advance with the network's
             // VirtualTime, not only the RealTime source this handler is built with
@@ -1853,6 +1862,32 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             None,
         )?;
         // No QUIC endpoint here (`None` above), so no native joins.
+        Ok((handler, inbound.new_connection_notifier))
+    }
+
+    /// [`Self::new_test`] with a join gate (`entei-freenet` fork, design
+    /// §11): the UDP transport carries the same `GateSettings` the node puts
+    /// in `UdpTransportConfig`.
+    #[cfg(test)]
+    pub(crate) fn new_test_with_join_gate(
+        socket_addr: SocketAddr,
+        socket: Arc<S>,
+        keypair: TransportKeypair,
+        is_gateway: bool,
+        join_gate: crate::transport::join_gate::GateSettings,
+    ) -> Result<(Self, mpsc::Receiver<PeerConnection<S>>), TransportError> {
+        let (handler, inbound, _listen_handle) = Self::config_listener(
+            socket,
+            keypair,
+            is_gateway,
+            socket_addr,
+            UdpTransportConfig {
+                join_gate,
+                ..UdpTransportConfig::default()
+            },
+            None,
+            None,
+        )?;
         Ok((handler, inbound.new_connection_notifier))
     }
 
@@ -2025,6 +2060,7 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
             bandwidth_limit,
             global_bandwidth,
             ledbat_min_ssthresh,
+            join_gate: Default::default(),
             recent_traversal_failures: RecentTraversalFailures::default(),
             // This listener's `time_source` is already VirtualTime, so the admission
             // clock needs no override.
@@ -2209,6 +2245,9 @@ struct UdpPacketsListener<S = UdpSocket, T: TimeSource = RealTime> {
     /// Minimum ssthresh floor for LEDBAT timeout recovery.
     /// Prevents ssthresh death spiral on high-latency paths.
     ledbat_min_ssthresh: Option<usize>,
+    /// The join gate (`entei-freenet` fork, design §11): a gateway's allowed
+    /// passphrase generations and a joiner's passphrase.
+    join_gate: crate::transport::join_gate::GateSettings,
     /// Outbound traversals that timed out (failure kind `NoResponse`,
     /// `Undecryptable` or `Incomplete`) in the last 10 s, to classify stray
     /// intros (telemetry only). Bounded by size and TTL.
@@ -4517,7 +4556,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                     }
 
                     tracing::info!(peer_addr = %remote_addr, "Starting NAT traversal");
-                    let (ongoing_connection, packets_sender, nat_observation) = self.traverse_nat(remote_addr, remote_public_key.clone());
+                    let (ongoing_connection, packets_sender, nat_observation) = self.traverse_nat(remote_addr, remote_public_key.clone(), origin);
 
                     if !self.connections.start_nat_traversal(remote_addr, packets_sender, open_connection) {
                         // Rejected AFTER the `has_nat_traversal` guard above: a
@@ -4796,6 +4835,11 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         let congestion_config = self.congestion_config.clone();
         let ack_version_floor = self.ack_version_floor();
         let advertised_version = self.advertised_version;
+        // The join gate (`entei-freenet` fork, design §11): the allowed
+        // passphrase generations, and this gateway's own static key the
+        // joiner's proof is bound to.
+        let join_gate = self.join_gate.gateway.clone();
+        let local_public = self.this_peer_keypair.public().clone();
 
         let (inbound_from_remote, mut next_inbound) =
             mpsc::channel::<PacketData<UnknownEncryption>>(GATEWAY_HANDSHAKE_CHANNEL_CAPACITY);
@@ -4916,7 +4960,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                 };
                 match timeout_result {
                     Some(Some(packet)) => {
-                        if packet.try_decrypt_sym(&inbound_key).is_err() {
+                        let Ok(decrypted) = packet.try_decrypt_sym(&inbound_key) else {
                             tracing::debug!(
                                 peer_addr = %remote_addr,
                                 direction = "inbound",
@@ -4926,11 +4970,52 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                             crate::transport::TRANSPORT_METRICS
                                 .record_handshake_unauthenticated_dropped(remote_addr);
                             continue;
-                        }
+                        };
                         // Authenticated handshake-completion ACK; meter it just
                         // like any other authenticated inbound packet (#3999).
                         crate::transport::TRANSPORT_METRICS
                             .record_packet_received(remote_addr, packet.data().len() as u64);
+                        // The join gate (`entei-freenet` fork, design §11): a
+                        // gateway with a gate configured only completes the
+                        // handshake for a joiner whose completion packet
+                        // carries a valid passphrase proof, bound to this
+                        // session's transcript (both session keys and the
+                        // advertised version). Refused joiners are cut here,
+                        // before the connection is established; the refusal is
+                        // counted and logged with the generation.
+                        if let Some(gate) = join_gate.as_deref().filter(|gate| gate.is_enabled()) {
+                            use crate::transport::join_gate as gate_mod;
+                            let proof = SymmetricMessage::deser(decrypted.data())
+                                .ok()
+                                .and_then(|message| match message.payload {
+                                    crate::transport::symmetric_message::SymmetricMessagePayload::JoinGateProof {
+                                        generation,
+                                        tag,
+                                    } => Some(gate_mod::GateProof { generation, tag }),
+                                    _ => None,
+                                });
+                            let joiner_key: [u8; 16] = outbound_key_bytes
+                                .try_into()
+                                .expect("checked to be 16 bytes above");
+                            let transcript = gate_mod::udp_transcript(
+                                &protoc_bytes,
+                                &joiner_key,
+                                &inbound_key_bytes,
+                            );
+                            match gate.verify(proof, &transcript, local_public.as_bytes()) {
+                                Ok(generation) => gate_mod::record_accepted(generation, "udp"),
+                                Err(refusal) => {
+                                    gate_mod::record_refused(&refusal, "udp");
+                                    return Err(TransportError::ConnectionEstablishmentFailure {
+                                        cause: format!(
+                                            "join refused ({})",
+                                            refusal.label()
+                                        )
+                                        .into(),
+                                    });
+                                }
+                            }
+                        }
                         break;
                     }
                     Some(None) => {
@@ -5048,6 +5133,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         &mut self,
         remote_addr: SocketAddr,
         remote_public_key: TransportPublicKey,
+        origin: NatAttemptOrigin,
     ) -> (
         TraverseNatFuture<S, T>,
         mpsc::Sender<PacketData<UnknownEncryption>>,
@@ -5140,6 +5226,9 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         }
 
         let transport_secret_key = self.this_peer_keypair.secret.clone();
+        // The join gate (`entei-freenet` fork, design §11): the passphrase
+        // this node presents when dialling its gateway.
+        let join_gate_credential = self.join_gate.credential.clone();
         let bandwidth_limit = self.bandwidth_limit;
         let global_bandwidth = self.global_bandwidth.clone();
         let _ledbat_min_ssthresh = self.ledbat_min_ssthresh;
@@ -5376,11 +5465,48 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                                 direction = "outbound",
                                                 "Sending back ack connection"
                                             );
-                                            let ack_packet = SymmetricMessage::ack_ok(
-                                                &outbound_sym_key,
-                                                inbound_sym_key_bytes,
-                                                remote_addr,
-                                            )?;
+                                            // The join gate (`entei-freenet`
+                                            // fork, design §11): a joiner
+                                            // dialling its gateway with a
+                                            // passphrase presents the proof in
+                                            // place of the plain
+                                            // handshake-completion ack. Its
+                                            // transcript binds both session
+                                            // keys and the version this joiner
+                                            // advertised.
+                                            let gate_proof = if origin
+                                                == NatAttemptOrigin::Gateway
+                                            {
+                                                join_gate_credential.as_deref().map(
+                                                    |credential| {
+                                                        let transcript =
+                                                            crate::transport::join_gate::udp_transcript(
+                                                                &advertised_version,
+                                                                &inbound_sym_key_bytes,
+                                                                &key,
+                                                            );
+                                                        credential.proof(
+                                                            &transcript,
+                                                            remote_public_key.as_bytes(),
+                                                        )
+                                                    },
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            let ack_packet = match gate_proof {
+                                                Some(proof) => {
+                                                    SymmetricMessage::join_gate_proof(
+                                                        &outbound_sym_key,
+                                                        proof,
+                                                    )?
+                                                }
+                                                None => SymmetricMessage::ack_ok(
+                                                    &outbound_sym_key,
+                                                    inbound_sym_key_bytes,
+                                                    remote_addr,
+                                                )?,
+                                            };
                                             // One-shot: nothing later in this
                                             // attempt re-sends it, so a failure
                                             // ends the attempt.
@@ -5519,7 +5645,8 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         | SymmetricMessagePayload::NoOp
                                         | SymmetricMessagePayload::Ping { .. }
                                         | SymmetricMessagePayload::Pong { .. }
-                                        | SymmetricMessagePayload::Upgrade(_) => {
+                                        | SymmetricMessagePayload::Upgrade(_)
+                                        | SymmetricMessagePayload::JoinGateProof { .. } => {
                                             tracing::trace!(
                                                 peer_addr = %remote_addr,
                                                 direction = "outbound",
@@ -6084,7 +6211,8 @@ fn ack_ok_parts(
         | SymmetricMessagePayload::NoOp
         | SymmetricMessagePayload::Ping { .. }
         | SymmetricMessagePayload::Pong { .. }
-        | SymmetricMessagePayload::Upgrade(_) => None,
+        | SymmetricMessagePayload::Upgrade(_)
+        | SymmetricMessagePayload::JoinGateProof { .. } => None,
     }
 }
 
@@ -7247,6 +7375,45 @@ pub mod mock_transport {
     static MOCK_PEER_PORT: AtomicU16 = AtomicU16::new(25000);
 
     #[allow(clippy::too_many_arguments)]
+    /// A mock gateway (`gateway`) or joiner with a join gate configured
+    /// (`entei-freenet` fork, design §11).
+    #[cfg(test)]
+    pub(crate) async fn create_mock_node_with_join_gate(
+        gateway: bool,
+        channels: Channels,
+        join_gate: crate::transport::join_gate::GateSettings,
+    ) -> anyhow::Result<(
+        TransportPublicKey,
+        (
+            OutboundConnectionHandler<MockSocket>,
+            mpsc::Receiver<PeerConnection<MockSocket>>,
+        ),
+        SocketAddr,
+    )> {
+        let peer_keypair = TransportKeypair::new();
+        let peer_pub = peer_keypair.public.clone();
+        let port = MOCK_PEER_PORT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let addr: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
+        let socket = Arc::new(
+            MockSocket::new(
+                PacketDropPolicy::ReceiveAll,
+                PacketDelayPolicy::NoDelay,
+                addr,
+                channels,
+            )
+            .await,
+        );
+        let (peer_conn, inbound_conn) = OutboundConnectionHandler::new_test_with_join_gate(
+            addr,
+            socket,
+            peer_keypair,
+            gateway,
+            join_gate,
+        )
+        .expect("failed to create peer");
+        Ok((peer_pub, (peer_conn, inbound_conn), addr))
+    }
+
     async fn create_mock_peer_internal(
         packet_drop_policy: PacketDropPolicy,
         packet_delay_policy: PacketDelayPolicy,

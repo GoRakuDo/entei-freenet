@@ -185,6 +185,24 @@ impl SymmetricMessage {
         Self::serialize_ack(&message, outbound_sym_key)
     }
 
+    /// The join gate proof packet a joiner sends as the handshake-completion
+    /// packet of a gateway join (in place of [`Self::ack_ok`]),
+    /// encrypted under the outbound session key the gateway gave in its ack.
+    pub(crate) fn join_gate_proof(
+        outbound_sym_key: &Aes128Gcm,
+        proof: crate::transport::join_gate::GateProof,
+    ) -> Result<PacketData<SymmetricAES>, bincode::Error> {
+        let message = Self {
+            packet_id: Self::FIRST_PACKET_ID,
+            confirm_receipt: vec![],
+            payload: SymmetricMessagePayload::JoinGateProof {
+                generation: proof.generation,
+                tag: proof.tag,
+            },
+        };
+        Self::serialize_ack(&message, outbound_sym_key)
+    }
+
     /// Version-carrying form of [`Self::ack_ok`] (#5161).
     ///
     /// Emits [`SymmetricMessagePayload::AckConnectionV2`], which is
@@ -435,6 +453,19 @@ pub(crate) enum SymmetricMessagePayload {
     /// 0.2.148 drops it, so a sender must first pass [`may_send_upgrade`] for
     /// the remote's version. A reply to a received Offer needs no such check.
     Upgrade(UpgradeControl),
+    /// Join gate proof (`entei-freenet` fork, design §11). Bincode index 8.
+    ///
+    /// Sent by a joiner, in place of the `AckConnection` that completes a
+    /// gateway join handshake, when it holds a passphrase (`JoinGateProof`).
+    /// Only a gateway with a join gate configured reads it; a gateway with no
+    /// gate ignores the payload (it never deserialises the completion
+    /// packet), and a vanilla gateway never looked at it either. A vanilla
+    /// joiner's `AckConnection` does not deserialise as this variant, which
+    /// is exactly how a gated gateway sees a proof-less joiner.
+    JoinGateProof {
+        generation: u16,
+        tag: [u8; 32],
+    },
 }
 
 /// The QUIC upgrade handshake carried by [`SymmetricMessagePayload::Upgrade`].
@@ -604,6 +635,9 @@ impl std::fmt::Display for SymmetricMessagePayload {
                 write!(f, "AckConnectionV2")
             }
             SymmetricMessagePayload::Upgrade(control) => write!(f, "Upgrade({control:?})"),
+            SymmetricMessagePayload::JoinGateProof { generation, .. } => {
+                write!(f, "JoinGateProof({generation})")
+            }
         }
     }
 }

@@ -185,6 +185,7 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
             advertised_version_override: Some(override_version),
             task_registrar: None,
             link_quality: None,
+            join_gate: Default::default(),
         },
         None,
         None,

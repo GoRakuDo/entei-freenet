@@ -147,7 +147,8 @@ pub(crate) fn classify(payload: &SymmetricMessagePayload) -> OutboundClass {
         // A few bytes of transport control, sent at most a few times per
         // connection and never metered by the token bucket: it must not wait
         // behind bulk, so it belongs with the handshake acks.
-        | SymmetricMessagePayload::Upgrade(_) => OutboundClass::MustFlow,
+        | SymmetricMessagePayload::Upgrade(_)
+        | SymmetricMessagePayload::JoinGateProof { .. } => OutboundClass::MustFlow,
     }
 }
 

@@ -220,6 +220,7 @@ mod crypto;
 pub(crate) mod demux;
 pub(crate) mod egress_cap;
 pub mod in_memory_socket;
+pub(crate) mod join_gate;
 pub(crate) mod join_versions;
 /// A NAT for the in-memory network (filtering only), used by NAT simulations.
 pub mod nat_model;
