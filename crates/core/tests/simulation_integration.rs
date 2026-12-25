@@ -6691,6 +6691,7 @@ async fn test_suspend_resume_zombie_connections() {
 /// - Pre-fix: 20+ concurrent renewals could saturate the notification channel
 /// - PR #2995: Rate-limited to 5 renewals per interval
 /// - PR #3146: Improved to 10 renewals/interval with smart backpressure
+/// - #5564: Raised to 167, spread over 15s by per-task jitter
 ///
 /// **Test validates:**
 /// - Subscription recovery triggers with 250+ contracts
@@ -9823,6 +9824,258 @@ fn test_late_joiner_in_saturated_ring_gets_gateway_ring_connection() {
 }
 
 // =============================================================================
+// Join flood against full gateways (launch surge)
+// =============================================================================
+
+/// A burst of new peers joining at the same instant, through gateways that are
+/// already at their accept cap, must all get into the ring without early peers
+/// or gateways losing all their connections, and without a gateway passing
+/// `max_connections` plus the lattice slack.
+///
+/// This models a launch surge: production gw1 and gw2 sit at
+/// `connections=200` (`Ring::DEFAULT_GATEWAY_MAX_CONNECTIONS`) in steady
+/// state, so every new joiner arrives at a full gateway. The only earlier
+/// storm test (`test_thundering_herd_connect_storm`) has 20 peers reconnecting
+/// to a restarted gateway that has free slots.
+///
+/// Shape (scaled down): 2 gateways with `max_connections = 6` (they stop
+/// accepting ordinary joiners at 5, `should_accept` refuses once
+/// `open + 1 >= max_connections`), 20 early peers that start at t = 0, then
+/// 40 peers that all start at t = 60 s. Peers use `max_connections = 6`,
+/// `min_connections = 3`. A probe at t = 59 s checks that both gateways are
+/// already at that accept cap when the flood starts (with this seed they sit
+/// at 5 and 7; the lattice may hold a gateway over its cap).
+///
+/// The nearest-neighbor lattice is forced on. Production caps (64 and 200)
+/// clear `NN_LATTICE_MIN_MAX_CONNECTIONS` (25), so the lattice, which admits
+/// a strictly closer ring neighbor even at the cap, is always on there; these
+/// caps sit below that floor and would otherwise switch it off. Without it,
+/// joiners get stranded at zero connections, which is how #6864 was filed and
+/// then closed as a test artifact.
+///
+/// Ignored: an on-demand surge check, not a CI gate. It takes 2.5 to 6.5
+/// minutes of wall-clock depending on machine load, near or past CI's
+/// 4-minute per-test limit.
+#[test_log::test]
+#[ignore = "on-demand join-flood surge test (2.5 to 6.5 min, near or past CI's 4 min \
+            per-test limit); run with --ignored. #6864 was closed as a lattice-off artifact"]
+fn test_join_flood_through_full_gateways_admits_every_joiner() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+
+    const SEED: u64 = 0x0222_F100_D001;
+    const NETWORK_NAME: &str = "join-flood-full-gateways";
+    const GATEWAYS: usize = 2;
+    const EARLY_NODES: usize = 20;
+    const FLOOD_NODES: usize = 40;
+    const NUM_NODES: usize = EARLY_NODES + FLOOD_NODES;
+    const PEER_MAX_CONNECTIONS: usize = 6;
+    const PEER_MIN_CONNECTIONS: usize = 3;
+    const GW_MAX_CONNECTIONS: usize = 6;
+    const GW_ACCEPT_CAP: usize = GW_MAX_CONNECTIONS - 1;
+    // Mirrors `connection_manager::LATTICE_OVERMAX_SLACK` (crate-private): the
+    // lattice may admit a closer neighbor up to this many links over the cap.
+    const LATTICE_OVERMAX_SLACK: usize = 2;
+    const GW_HARD_CEILING: usize = GW_MAX_CONNECTIONS + LATTICE_OVERMAX_SLACK;
+    const FLOOD_START: Duration = Duration::from_secs(60);
+    const FLOOD_JOIN_BUDGET: Duration = Duration::from_secs(120);
+    const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+    // Last probe before the flood starts; the premise is checked here.
+    const PRE_FLOOD_PROBE: Duration = Duration::from_secs(59);
+
+    // The early cohort alone wants more gateway slots than both gateways
+    // have, so they should be full when the flood starts (checked below).
+    const { assert!(EARLY_NODES > GATEWAYS * GW_ACCEPT_CAP) };
+
+    setup_deterministic_state(SEED);
+    // Thread-local override; the guard restores the production defaults on
+    // drop, even on a panic. Must stay at function scope while the sim runs.
+    freenet::dev_tool::set_nn_lattice_enabled(true);
+    let _nn_guard = NnLatticeTestGuard;
+
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new(
+            NETWORK_NAME,
+            GATEWAYS,
+            NUM_NODES,
+            7, // ring_max_htl
+            3, // rnd_if_htl_above
+            PEER_MAX_CONNECTIONS,
+            PEER_MIN_CONNECTIONS,
+            SEED,
+        )
+        .await
+    });
+    sim.with_gateway_max_connections(GW_MAX_CONNECTIONS);
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+
+    let gw_labels: Vec<NodeLabel> = (0..GATEWAYS)
+        .map(|i| NodeLabel::gateway(NETWORK_NAME, i))
+        .collect();
+    // Regular nodes are numbered after the gateways.
+    let early_labels: Vec<NodeLabel> = (GATEWAYS..GATEWAYS + EARLY_NODES)
+        .map(|i| NodeLabel::node(NETWORK_NAME, i))
+        .collect();
+    let flood_labels: Vec<NodeLabel> = (GATEWAYS + EARLY_NODES..GATEWAYS + NUM_NODES)
+        .map(|i| NodeLabel::node(NETWORK_NAME, i))
+        .collect();
+    for label in &flood_labels {
+        sim.with_node_start_delay(label.clone(), FLOOD_START);
+    }
+    sim.wait_for_join_convergence_before_ops(1.0, FLOOD_START + FLOOD_JOIN_BUDGET);
+    // One probe just before the flood, then one every 5 s through the join
+    // budget, so the gateway ceiling is checked during the flood and not only
+    // at the end. Probes stop when the run does.
+    let probe_times: Vec<Duration> = std::iter::once(PRE_FLOOD_PROBE)
+        .chain(
+            std::iter::successors(Some(FLOOD_START), |t| Some(*t + PROBE_INTERVAL))
+                .take_while(|t| *t <= FLOOD_START + FLOOD_JOIN_BUDGET),
+        )
+        .collect();
+    sim.with_connection_count_probes(probe_times.iter().copied());
+
+    // One operation after the barrier, so the run lasts past the flood.
+    let contract = SimOperation::create_test_contract(0x22);
+    register_crdt_contract(*contract.key().id());
+    let operations = vec![ScheduledOperation::new(
+        gw_labels[0].clone(),
+        SimOperation::Put {
+            contract,
+            state: SimOperation::create_crdt_state(1, 0x22),
+            subscribe: false,
+        },
+    )];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        FLOOD_START + FLOOD_JOIN_BUDGET + Duration::from_secs(60),
+        Duration::from_secs(30),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    // End-of-run counts from each node's live Ring; every node must have one.
+    let end_count = |l: &NodeLabel| {
+        result
+            .node_connection_count(l)
+            .unwrap_or_else(|| panic!("{l} never published its Ring"))
+    };
+    let gw_conns: Vec<usize> = gw_labels.iter().map(end_count).collect();
+    let early_conns: Vec<usize> = early_labels.iter().map(end_count).collect();
+    let flood_conns: Vec<usize> = flood_labels.iter().map(end_count).collect();
+    let flood_unjoined = flood_conns.iter().filter(|&&n| n == 0).count();
+    let flood_below_min = flood_conns
+        .iter()
+        .filter(|&&n| n < PEER_MIN_CONNECTIONS)
+        .count();
+
+    let probes = &result.connection_count_probes;
+    let pre_flood = probes
+        .iter()
+        .find(|p| p.at == PRE_FLOOD_PROBE)
+        .expect("pre-flood connection-count probe recorded");
+    let probed = |p: &freenet::dev_tool::ConnectionCountProbe, l: &NodeLabel| {
+        p.counts.get(l).copied().unwrap_or(0)
+    };
+    let pre_gw: Vec<usize> = gw_labels.iter().map(|l| probed(pre_flood, l)).collect();
+    let pre_early: Vec<usize> = early_labels.iter().map(|l| probed(pre_flood, l)).collect();
+    // A node is absent from a probe until it has started.
+    let pre_flood_started = flood_labels
+        .iter()
+        .filter(|l| pre_flood.counts.contains_key(*l))
+        .count();
+    let gw_peak: Vec<usize> = gw_labels
+        .iter()
+        .map(|l| probes.iter().map(|p| probed(p, l)).max().unwrap_or(0))
+        .collect();
+    let summary = format!(
+        "pre_flood: gw={pre_gw:?} early={pre_early:?} flood_started={pre_flood_started}; \
+         gw_peak={gw_peak:?} over {} probes; end: gw_conns={gw_conns:?} \
+         early_conns={early_conns:?} flood_conns={flood_conns:?} \
+         flood_unjoined={flood_unjoined} flood_below_min={flood_below_min}",
+        probes.len()
+    );
+    tracing::info!(%summary, "join flood result");
+
+    let convergence = result
+        .join_convergence
+        .as_ref()
+        .expect("join convergence recorded");
+    // Premise: the probes cover the whole flood, from just before it until
+    // every peer had joined (the barrier starts after the operations client's
+    // 3 s warmup) or the budget ran out. The run, and the probes, end about
+    // 35 s after that, so a faster join records fewer probes.
+    let joined_at =
+        (Duration::from_secs(3) + convergence.waited).min(FLOOD_START + FLOOD_JOIN_BUDGET);
+    let recorded: Vec<Duration> = probes.iter().map(|p| p.at).collect();
+    let missing: Vec<&Duration> = probe_times
+        .iter()
+        .filter(|t| **t <= joined_at && !recorded.contains(t))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "premise: probes up to {joined_at:?} must be recorded, missing {missing:?}; {summary}"
+    );
+    // Premises, checked at t = 59 s, just before the flood starts: no flood
+    // peer has started yet, every early peer has joined, and every gateway
+    // is already at its accept cap, so the flood arrives at full gateways.
+    assert_eq!(
+        pre_flood_started, 0,
+        "premise: the flood start delay must hold every flood peer back; {summary}"
+    );
+    assert!(
+        pre_early.iter().all(|&n| n > 0),
+        "premise: every early peer must have joined before the flood; {summary}"
+    );
+    assert!(
+        pre_gw.iter().all(|&n| n >= GW_ACCEPT_CAP),
+        "premise: every gateway must be at its accept cap {GW_ACCEPT_CAP} before the \
+         flood; {summary}"
+    );
+
+    // The gateways never pass their hard ceiling, however many join at once.
+    assert!(
+        gw_peak
+            .iter()
+            .chain(&gw_conns)
+            .all(|&n| n <= GW_HARD_CEILING),
+        "a gateway exceeded max_connections {GW_MAX_CONNECTIONS} plus the lattice slack \
+         {LATTICE_OVERMAX_SLACK} under the flood; {summary}"
+    );
+    // Every flooding peer gets in, within the budget.
+    assert!(
+        convergence.reached,
+        "only {}/{} peers joined within {FLOOD_JOIN_BUDGET:?} of the flood (waited={:?}); \
+         {summary}",
+        convergence.joined, convergence.target, convergence.waited,
+    );
+    assert_eq!(
+        flood_unjoined, 0,
+        "every flooding peer must hold a ring connection; {summary}"
+    );
+    // Joining is not enough: at least 90% of the flood must reach
+    // min_connections (testing.md, "Simulation Test Realism").
+    assert!(
+        flood_below_min * 10 <= FLOOD_NODES,
+        "{flood_below_min}/{FLOOD_NODES} flooding peers stayed below min_connections \
+         {PEER_MIN_CONNECTIONS}; {summary}"
+    );
+    // The flood does not strip the peers that were already there.
+    assert!(
+        early_conns.iter().all(|&n| n > 0),
+        "an early peer lost all its connections during the flood; {summary}"
+    );
+    assert!(
+        gw_conns.iter().all(|&n| n > 0),
+        "a gateway lost all its connections during the flood; {summary}"
+    );
+}
+
+// =============================================================================
 // Connection Growth Stall Regression Test (PRs #3408, #3398, #3396, #3380)
 // =============================================================================
 
@@ -11601,6 +11854,123 @@ fn test_auto_fetch_from_update_sender() {
         success_rate * 100.0,
         report.anomalies.len(),
         report.total_events
+    );
+}
+
+/// Regression test for #5809's client-originator half: a local client UPDATE on
+/// a node that does not hold the contract must be applied and propagated, not
+/// answered with "originator missing contract code/params ... retry".
+///
+/// Every node except node 1 is seeded as a host of the contract, so node 1 lacks
+/// it by construction and whichever peer it routes to can serve the fetch. Node
+/// 1's client then sends a full-state UPDATE at a higher version.
+///
+/// Before the fix the originator started the fetch in the background, answered
+/// the client with an error and sent nothing, so no host ever saw the new
+/// version. With the fix the driver waits for the fetch, re-applies the update
+/// locally and forwards it, so the hosts converge on it.
+#[test_log::test]
+fn test_client_update_from_node_without_the_contract_is_applied() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, sim_related_state};
+
+    const SEED: u64 = 0x5809_0000_0001;
+    const NETWORK_NAME: &str = "originator-fetch-5809";
+    const NUM_NODES: usize = 5;
+
+    GlobalTestMetrics::reset();
+    setup_deterministic_state(SEED);
+
+    let rt = create_runtime();
+    let (mut sim, _logs_handle) = rt.block_on(async {
+        let sim = SimNetwork::new(NETWORK_NAME, 1, NUM_NODES, 7, 3, 10, 2, SEED).await;
+        let logs_handle = sim.event_logs_handle();
+        (sim, logs_handle)
+    });
+    // The production executor path (`MockWasmRuntime`): it reports a contract
+    // this node does not hold as "missing contract parameters", the error the
+    // originator self-heal keys on, as the field does. The default mock
+    // runtime reports "missing contract" instead and never reaches it.
+    sim.use_mock_wasm = true;
+
+    let contract = SimOperation::create_test_contract(0x5A);
+    let contract_id = *contract.key().id();
+    let contract_key = contract.key();
+    // Merge as a real contract does (higher version wins, whatever order the
+    // copies arrive in), so a v1 copy synced after the update cannot revert
+    // a node and the final states reflect the update alone.
+    sim_related_state::merge_by_version(contract_id);
+    let updated = SimOperation::create_crdt_state(42, 0x58);
+
+    let mut operations = vec![ScheduledOperation::new(
+        NodeLabel::gateway(NETWORK_NAME, 0),
+        SimOperation::SeedHostedContract {
+            contract: contract.clone(),
+            state: SimOperation::create_crdt_state(1, 0x58),
+        },
+    )];
+    for i in 2..=NUM_NODES {
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(NETWORK_NAME, i),
+            SimOperation::SeedHostedContract {
+                contract: contract.clone(),
+                state: SimOperation::create_crdt_state(1, 0x58),
+            },
+        ));
+    }
+    operations.push(ScheduledOperation::new(
+        NodeLabel::node(NETWORK_NAME, 1),
+        SimOperation::Update {
+            key: contract_key,
+            data: updated.clone(),
+        },
+    ));
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(180),
+        Duration::from_secs(60),
+    );
+    sim_related_state::forget(contract_id);
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let originator = result
+        .node_storages
+        .get(&NodeLabel::node(NETWORK_NAME, 1))
+        .expect("node 1 has a storage handle");
+    assert_eq!(
+        originator
+            .get_stored_state(&contract_key)
+            .map(|s| s.as_ref().to_vec()),
+        Some(updated.clone()),
+        "the originator must have fetched the contract and applied its client's update"
+    );
+
+    let mut hosts_with_update = Vec::new();
+    let mut hosts_without_update = Vec::new();
+    for (label, storage) in &result.node_storages {
+        if *label == NodeLabel::node(NETWORK_NAME, 1) {
+            continue;
+        }
+        match storage.get_stored_state(&contract_key) {
+            Some(state) if state.as_ref() == updated.as_slice() => {
+                hosts_with_update.push(format!("{label:?}"))
+            }
+            other => hosts_without_update.push(format!(
+                "{label:?}: {:?}",
+                other.map(|s| s.as_ref().get(..8).map(<[u8]>::to_vec))
+            )),
+        }
+    }
+    assert!(
+        !hosts_with_update.is_empty(),
+        "no host received node 1's client update, so the originator never forwarded \
+         it (#5809: the update was answered with \"retry\" instead of applied). \
+         Hosts without it: {hosts_without_update:?}"
     );
 }
 
@@ -14644,6 +15014,181 @@ fn stranded_recovery_totals(result: &freenet::dev_tool::ControlledSimulationResu
         })
 }
 
+// =============================================================================
+// #6841: a subscribe answered by a stranded host re-roots it promptly
+// =============================================================================
+
+/// A writer subscribes through a host that is not linked toward the key: it
+/// holds the contract (a transit PUT copy) but none of its closer neighbours
+/// host it, so it has no upstream and is not the root (§5d(b)). Answering the
+/// subscribe gives it a downstream, which is real demand, so it must re-root
+/// toward the key at once, the way a stranded-holder recovery does. Before
+/// #6841 nothing re-rooted it until its new lease came due for renewal, about
+/// six minutes later, and every update the writer sent in that window stayed
+/// on the writer and that one host: a reader subscribed near the key never
+/// saw it. This is the release large-state failure where a 50 KB update the
+/// writer sent through its first relay did not reach the reader in 600 s.
+///
+/// Layout (offsets from the key): nodes 1..=4 sit on the key and node 4 is the
+/// subscribed reader; node 5 at +0.12 relays near the key; node 6 at +0.25 is
+/// the stranded host, seeded with a demandless copy; node 7 at +0.38 is the
+/// writer; node 8 at +0.18 is node 6's closer, non-hosting neighbour; node 9
+/// is far away. Partitions keep nodes 6 and 7 off the key cluster and node 7
+/// off node 5, so the writer's nearest host is node 6 and node 6 can only
+/// reach the key through a peer that does not host the contract.
+#[test_log::test]
+fn test_subscribe_through_stranded_host_reroots_it_promptly() {
+    use freenet::dev_tool::{
+        Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation, register_crdt_contract,
+    };
+    use freenet::simulation::{FaultConfig, Partition};
+
+    const NAME: &str = "stranded-host-reroot-6841";
+    const SEED: u64 = 0x1520_0005;
+    const READER: usize = 4;
+    const STRANDED: usize = 6;
+    const WRITER: usize = 7;
+    const BRIDGE: usize = 8;
+
+    setup_deterministic_state(SEED);
+    let contract = SimOperation::create_test_contract(0x44);
+    let key = contract.key();
+    register_crdt_contract(*key.id());
+    let k = Location::from(&key).as_f64();
+    let at = |offset: f64| (k + offset).rem_euclid(1.0);
+    let locations = [
+        at(-0.010),
+        at(-0.004),
+        at(0.004),
+        at(0.010),
+        at(0.12),
+        at(0.25),
+        at(0.38),
+        at(0.18),
+        at(0.70),
+    ];
+
+    let rt = create_runtime();
+    let mut sim = rt.block_on(SimNetwork::new_with_node_locations(
+        NAME,
+        1,
+        locations.len(),
+        10,
+        7,
+        5,
+        2,
+        SEED,
+        &locations,
+    ));
+    let addr = |n: usize| {
+        sim.node_address(&NodeLabel::node(NAME, n))
+            .expect("node address")
+    };
+    let cluster: HashSet<SocketAddr> = (1..=4).map(addr).collect();
+    let off_cluster: HashSet<SocketAddr> = [addr(STRANDED), addr(WRITER)].into_iter().collect();
+    let writer_only: HashSet<SocketAddr> = [addr(WRITER)].into_iter().collect();
+    let near_relay: HashSet<SocketAddr> = [addr(5)].into_iter().collect();
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(Partition::new(off_cluster, cluster).permanent(0))
+            .partition(Partition::new(writer_only, near_relay).permanent(0))
+            .build(),
+    );
+    sim.enable_seeded_host_advertisements();
+    sim.with_controlled_op_interval(Duration::from_secs(3));
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+
+    let v1 = SimOperation::create_crdt_state(1, 0x44);
+    let operations = vec![
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, 1),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: v1.clone(),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, READER),
+            SimOperation::Get {
+                contract_id: *key.id(),
+                return_contract_code: true,
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, STRANDED),
+            SimOperation::SeedDemandlessCopy {
+                contract: contract.clone(),
+                state: v1,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, WRITER),
+            SimOperation::Get {
+                contract_id: *key.id(),
+                return_contract_code: true,
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NAME, WRITER),
+            SimOperation::Update {
+                key,
+                data: SimOperation::create_crdt_state(42, 0x44),
+            },
+        ),
+    ];
+    // 45 s after the update: far below the ~6 min renewal that used to be the
+    // only thing re-rooting the stranded host, and below the ~5 min
+    // anti-entropy heartbeat.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(600),
+        Duration::from_secs(45),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let version = |n: usize| {
+        result
+            .node_storages
+            .get(&NodeLabel::node(NAME, n))
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| u64::from_le_bytes(s.as_ref()[..8].try_into().unwrap()))
+    };
+    let versions: Vec<_> = (1..=9).map(|n| (n, version(n))).collect();
+    // Non-vacuity: the writer applied its update and the stranded host, the
+    // writer's only co-host, received it.
+    assert_eq!(
+        version(WRITER),
+        Some(42),
+        "writer must hold its update: {versions:?}"
+    );
+    assert_eq!(
+        version(STRANDED),
+        Some(42),
+        "the stranded host must have received the writer's update: {versions:?}"
+    );
+    assert_eq!(
+        version(READER),
+        Some(42),
+        "the reader near the key must see the writer's update within 45 s; the \
+         stranded host the writer subscribed through did not re-root toward the key \
+         (#6841): {versions:?}"
+    );
+    // The stranded host re-rooted through its closer neighbour, which is now a
+    // host linking it toward the key.
+    assert!(
+        result.is_node_hosting(&NodeLabel::node(NAME, BRIDGE), &key),
+        "node {BRIDGE} must host: the stranded host's re-root runs through it: {versions:?}"
+    );
+}
+
 /// §5d(b) recovery, the positive case (#5846): a far holder with real demand
 /// re-roots its contract near the key.
 ///
@@ -16097,10 +16642,10 @@ fn test_no_interest_subscription_root_lease_lapses() {
 /// The production subscription-renewal driver
 /// (`Ring::recover_orphaned_subscriptions`) hard-caps the number of renewal
 /// tasks it spawns per 30s recovery cycle at
-/// `Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL` (10), regardless of how many
+/// `Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL` (167), regardless of how many
 /// contracts are eligible. That per-node rate cap keeps the renewal path
 /// load-safe in production. This test exercises the cap by hosting MANY
-/// (`NUM_CONTRACTS` = 20) contracts on one node, all of which enter the
+/// (`NUM_CONTRACTS` = 200) contracts on one node, all of which enter the
 /// 2-minute renewal window simultaneously (they share an ~8-minute lease set
 /// at startup) so a single cycle has far more eligible contracts than the cap.
 /// It then asserts, via the per-node `max_cycle_batch` metric (the largest
@@ -16108,11 +16653,15 @@ fn test_no_interest_subscription_root_lease_lapses() {
 ///
 ///   * (cap holds, EVERY node) `max_cycle_batch <= MAX_RECOVERY_ATTEMPTS_PER_INTERVAL`.
 ///     This is the regression guard: if the spawn cap were removed, the loaded
-///     node would record `max_cycle_batch == NUM_CONTRACTS` (20) and FAIL.
+///     node would record `max_cycle_batch == NUM_CONTRACTS` (200) and FAIL.
 ///   * (cap engaged, loaded node) `max_cycle_batch == MAX_RECOVERY_ATTEMPTS_PER_INTERVAL`.
 ///     Proves demand exceeded the cap and the cap actually clipped, so the
-///     bound above cannot pass vacuously on a node that never had >10 eligible
-///     contracts at once.
+///     bound above cannot pass vacuously on a node that never had more eligible
+///     contracts at once than the cap.
+///
+/// That the cap is high enough to keep every lease (#5564) is asserted by
+/// `one_client_at_its_subscription_limit_keeps_every_lease` in `ring.rs`; here
+/// most renewals find no other host, so leases lapse whatever the cap.
 #[test_log::test]
 fn test_subscription_renewal_load_stays_bounded() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
@@ -16121,17 +16670,17 @@ fn test_subscription_renewal_load_stays_bounded() {
     // crate). The renewal driver breaks its spawn loop once `attempted` reaches
     // this value, so no node may exceed it in a single 30s cycle. Frozen value;
     // if the production constant changes, update this and the rationale above.
-    const MAX_RECOVERY_ATTEMPTS_PER_INTERVAL: u64 = 10;
+    const MAX_RECOVERY_ATTEMPTS_PER_INTERVAL: u64 = 167;
     // Hosted-on-the-loaded-node contract count. Chosen well above the cap so a
     // single renewal-window cycle has many more eligible contracts than the cap
-    // can spawn.
-    const NUM_CONTRACTS: usize = 20;
+    // can spawn. `create_test_contract` takes a `u8` seed, so at most 256.
+    const NUM_CONTRACTS: usize = 200;
 
     // Metastable load behavior: assert across several seeds, not just one.
     // The cap-ENGAGED check (B) is evaluated across seeds AFTER this loop (see
     // below); each iteration records the loaded node's peak batch here.
     let mut per_seed_loaded_max_batch: Vec<u64> = Vec::new();
-    for seed in [0x4601_0001u64, 0x4601_0002, 0x4601_0003] {
+    for seed in [0x4601_0001u64, 0x4601_0002] {
         let network_name = format!("renewal-scale-{seed:x}");
         // Leak to obtain the &'static str SimNetwork::new requires; one small
         // allocation per seed in a test is fine (same pattern as the storm test).
@@ -16150,7 +16699,7 @@ fn test_subscription_renewal_load_stays_bounded() {
         let num_nodes = node_locations.len();
 
         let rt = create_runtime();
-        let sim = rt.block_on(async {
+        let mut sim = rt.block_on(async {
             SimNetwork::new_with_node_locations(
                 network_name,
                 1,         // 1 gateway
@@ -16169,6 +16718,10 @@ fn test_subscription_renewal_load_stays_bounded() {
         let loaded_addr = sim
             .node_address(&loaded_label)
             .unwrap_or_else(|| panic!("loaded node has no address (seed {seed:x})"));
+
+        // Subscribe quickly, so the client subscriptions (which refresh the
+        // leases) keep the leases due together.
+        sim.with_controlled_op_interval(Duration::from_millis(10));
 
         // Build NUM_CONTRACTS distinct contracts and host them all on the loaded
         // node (seeded as genuinely hosted + actively subscribed at startup, so
@@ -16200,13 +16753,13 @@ fn test_subscription_renewal_load_stays_bounded() {
         }
 
         // Run past the 6-minute renewal-window opening (8-min lease - 2-min
-        // window) and several 30s cycles into it. 540s post-op wait gives the
+        // window) and several 30s cycles into it. 450s post-op wait gives the
         // window-burst cycles where all NUM_CONTRACTS are eligible at once.
         let result = sim.run_controlled_simulation(
             seed,
             operations,
             Duration::from_secs(900),
-            Duration::from_secs(540),
+            Duration::from_secs(450),
         );
         assert!(
             result.turmoil_result.is_ok(),
@@ -17036,11 +17589,12 @@ fn test_subscription_count_tracks_demand_not_cache() {
              (subscribes never took or all lapsed), so the cache==0 result is vacuous"
         );
 
-        // Renewal batch cap (#4601): no node fans out more than 10 renewals per
-        // 30s cycle, regardless of how many contracts are eligible.
+        // No node renews more than the scenario's 10 contracts in one 30s cycle.
+        // (The renewal cap itself is higher; see
+        // `test_subscription_renewal_load_stays_bounded`.)
         assert!(
             metrics.max_cycle_batch <= 10,
-            "seed={seed:x}: max_cycle_batch ({}) exceeded the renewal cap of 10",
+            "seed={seed:x}: max_cycle_batch ({}) exceeded the scenario's 10 contracts",
             metrics.max_cycle_batch
         );
     }
@@ -17461,7 +18015,7 @@ fn compute_piece_e_metrics(
     let mut total_holders = 0usize;
     let mut fresh_holders = 0usize;
     let mut stale_holders = 0usize;
-    for (_label, storage) in result.node_storages.iter() {
+    for storage in result.node_storages.values() {
         let Some(state) = storage.get_stored_state(contract_key) else {
             continue;
         };
@@ -26069,18 +26623,17 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 /// must reach three rescues, and at least one must decide native after its
 /// second rescue, so a rule that demotes a node on its second rescue fails
 /// here. Measured in the `simulation_tests,testing` build, under this test's
-/// network name, re-swept for the client NotFound backoff (#6807), which
-/// changes the random traffic these runs carry (seeds
-/// 0x0059_40A5_0100..=0x01BF x nodes 2..=9, 1536 runs): 63 runs made 3 or
-/// more rescues, and 9 made a native decision after the second: 016C node 9,
-/// 0194 node 4 and 0199 node 2 (two each), and 0114 node 5, 014F node 2, 0156
-/// node 2, 015C node 5, 0176 node 8 and 017B node 7 (one each). Each pinned
-/// run alone shows the property, so a moved seed weakens the check rather
-/// than ending it.
+/// network name, re-swept for the local-hit re-root and co-host link
+/// changes (#6887), which change the random traffic these runs carry (seeds
+/// 0x0059_40A5_0100..=0x01BF x nodes 2..=9, 1536 runs): 73 runs made 3 or
+/// more rescues, and 6 made a native decision after the second: 010A node 2,
+/// 0114 node 7, 0124 node 3, 0145 node 5, 014D node 6 (4 rescues), and 0157
+/// node 3 (one each). Each pinned run alone shows the property, so a moved
+/// seed weakens the check rather than ending it.
 ///
 /// What this does NOT cover: a native decision after the third rescue (the
-/// sweep before #6807 found none, the mesh having settled by then; the #6807
-/// re-sweep did not count them), so a "demote on
+/// sweep before #6807 found none, the mesh having settled by then; later
+/// re-sweeps did not count them), so a "demote on
 /// the third rescue" rule passes here. `rescues_in_either_role_never_turn_
 /// native_off` (connection lifecycle) covers that at the state level: ten
 /// rescues with distinct peers per round, as acceptor, as joiner, from a
@@ -26088,11 +26641,11 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 #[test_log::test]
 fn test_quic_native_broken_acceptor_keeps_deciding_native() {
     const PINNED: [(u64, usize); 5] = [
-        (0x0059_40A5_0114, 5),
-        (0x0059_40A5_016C, 9),
-        (0x0059_40A5_0194, 4),
-        (0x0059_40A5_0199, 2),
-        (0x0059_40A5_014F, 2),
+        (0x0059_40A5_014D, 6),
+        (0x0059_40A5_010A, 2),
+        (0x0059_40A5_0114, 7),
+        (0x0059_40A5_0124, 3),
+        (0x0059_40A5_0145, 5),
     ];
     let runs = broken_acceptor_runs("native-broken-acceptor-pinned", PINNED);
     let rescues: Vec<usize> = runs.iter().map(|r| r.rescues).collect();

@@ -836,7 +836,8 @@ pub enum ReconcileShadowSite {
     /// by the recovery loop). **FLIPPED (keystone sub-task 3, #4642):** this site
     /// no longer records a shadow — it DRIVES (`OpManager::reconcile_wants_renewal`
     /// gates the renewal spawn). The counter is retained but its meaning shifted:
-    /// `comparisons` now counts renewal-gate decisions and `divergences`/`renew`
+    /// `comparisons` now counts renewal-gate decisions, one per due contract per
+    /// tick (before #5564, at most one batch per tick), and `divergences`/`renew`
     /// count the times the STRICT-farther interest gate SUPPRESSED a renewal the
     /// old ANY-downstream set would have done — the "renewal tracks active demand,
     /// not cache size" ship-gate falsifier (design §5a / #3763), not a divergence.
@@ -1196,6 +1197,9 @@ pub enum FailureReason {
 
 /// Initialize the global network status tracker.
 ///
+/// `listening_port` is the node's UDP port, or 0 for a node that has none
+/// because it never joins the network (`freenet local`).
+///
 /// In production `init()` runs exactly once, at node startup, on one of the
 /// two mutually-exclusive bring-up paths (`run_local_node` or `run_node`),
 /// so the first call installs the tracker. If it is called again — which in
@@ -1285,6 +1289,9 @@ pub fn is_known_gateway(addr: &SocketAddr) -> bool {
     })
 }
 
+/// How many of the most recent connection failures are kept, to bound memory.
+pub const MAX_RECORDED_FAILURES: usize = 20;
+
 /// Record a gateway connection failure with a classified reason.
 pub fn record_gateway_failure(address: SocketAddr, reason: FailureReason) {
     if let Some(status) = status_cell() {
@@ -1295,8 +1302,7 @@ pub fn record_gateway_failure(address: SocketAddr, reason: FailureReason) {
                 s.nat_stats.record(false);
             }
             s.gateway_failures.push(GatewayFailure { address, reason });
-            // Keep only the most recent failures to avoid unbounded growth
-            if s.gateway_failures.len() > 20 {
+            if s.gateway_failures.len() > MAX_RECORDED_FAILURES {
                 s.gateway_failures.remove(0);
             }
         }
@@ -2310,6 +2316,10 @@ pub struct NetworkStatusSnapshot {
     pub fair_queue: crate::contract::FairQueueStats,
     /// Period transport metrics (current values, not reset on read).
     pub transport_snapshot: TransportSnapshot,
+    /// How long ago the period counters in `transport_snapshot` were last
+    /// reset. `None` (always, with telemetry off) means never: they cover the
+    /// time since the node started, like `bytes_uploaded`.
+    pub transport_period_age: Option<Duration>,
     /// Contract ban list (Phase 7, #4302). Drives the "N contracts on
     /// ban list" tile and the per-entry list in the dashboard's ban-list
     /// card. Read from the canonical `Ring::contract_ban_list` via the
@@ -2654,7 +2664,7 @@ pub fn get_snapshot() -> Option<NetworkStatusSnapshot> {
 /// [`get_snapshot`] as of `now`. Split out so a test can ask what the
 /// dashboard shows some time from now without sleeping or constructing an
 /// `Instant` in the past (which can underflow on a freshly booted machine).
-fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
+pub(crate) fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
     let status = status_cell()?;
     // Call every registered provider BEFORE taking the NETWORK_STATUS read
     // guard. Providers lock ring/connection state (e.g. the ring-stats provider
@@ -2717,6 +2727,10 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
 
     let s = status.read().ok()?;
 
+    let has_version_mismatch = s
+        .gateway_failures
+        .iter()
+        .any(|f| matches!(f.reason, FailureReason::VersionMismatch { .. }));
     let failures = s
         .gateway_failures
         .iter()
@@ -2742,6 +2756,10 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
                              port <code>{}</code> is open in your firewall.",
                             s.listening_port
                         )
+                    } else if has_version_mismatch {
+                        // The banner gives the cause and the fix; advice about
+                        // the port here would compete with it.
+                        "<strong>NAT traversal failed</strong>: Can't reach gateway.".to_string()
                     } else {
                         format!(
                             "<strong>NAT traversal failed</strong>: Can't reach gateway. \
@@ -2790,10 +2808,6 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         gateway_only && gateway_only_is_persisting(s.gateway_only_since, now);
 
     let elapsed_secs = now.saturating_duration_since(s.started_at).as_secs();
-    let has_version_mismatch = s
-        .gateway_failures
-        .iter()
-        .any(|f| matches!(f.reason, FailureReason::VersionMismatch { .. }));
     let nat_stats = NatStatsSnapshot {
         attempts: s.nat_stats.attempts,
         successes: s.nat_stats.successes,
@@ -2819,6 +2833,8 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
     let bytes_uploaded = TRANSPORT_METRICS.cumulative_bytes_sent();
     let bytes_downloaded = TRANSPORT_METRICS.cumulative_bytes_received();
 
+    // Age first: see `period_age` for why the order matters.
+    let transport_period_age = TRANSPORT_METRICS.period_age();
     let transport_snapshot = TRANSPORT_METRICS.read_snapshot();
 
     Some(NetworkStatusSnapshot {
@@ -2865,6 +2881,7 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         health,
         ring_stats,
         transport_snapshot,
+        transport_period_age,
         ban_list,
         hosting,
         compile_isolation_degraded: compile_isolation_degraded(),
@@ -4114,6 +4131,19 @@ mod tests {
         let snap = get_snapshot().unwrap();
         assert_eq!(snap.nat_stats.attempts, 3);
         assert_eq!(snap.nat_stats.successes, 1);
+    }
+
+    /// The dashboard picks the period it prints above the transport numbers
+    /// from this field, so the snapshot must carry the live value. Only marks
+    /// the reset: a real `take_snapshot` would zero counters other tests read.
+    #[test]
+    fn snapshot_carries_the_age_of_the_transport_counters() {
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
+        init(31342, HashSet::new(), "0.1.148".to_string());
+
+        TRANSPORT_METRICS.mark_period_reset();
+        assert!(get_snapshot().unwrap().transport_period_age.is_some());
     }
 
     #[test]

@@ -125,7 +125,7 @@ pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> R
     super::super::url_handler::unregister_for_uninstall();
 
     if super::purge::should_purge(purge, keep_data)? {
-        super::purge::purge_data_dirs(false)?;
+        super::purge::purge_data_dirs(None)?;
         println!("All Freenet data, config, and logs removed.");
     }
 
@@ -332,6 +332,12 @@ fn list_freenet_processes() -> Option<Vec<(u32, String)>> {
             "Get-CimInstance Win32_Process -Filter \"Name='freenet.exe'\" -ErrorAction Stop | \
              ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }",
         ])
+        // Run from PowerShell 7, we inherit its module path, in which Windows
+        // PowerShell 5.1 can find a `Get-CimInstance` it cannot load. The
+        // listing then fails, `service stop` and `service disable` stop
+        // nothing, and the old node keeps running. Without the variable 5.1
+        // uses its own default path.
+        .env_remove("PSModulePath")
         .output()
         .ok()?;
     if !output.status.success() {

@@ -437,6 +437,10 @@ pub fn classify_update_subprocess(
             UpdateSubprocessOutcome::AlreadyUpToDate
         }
         Ok(_) => UpdateSubprocessOutcome::OtherFailure,
+        // The wrapper stopped it because it was asked to stop itself (#5228).
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            UpdateSubprocessOutcome::OtherFailure
+        }
         Err(_) => UpdateSubprocessOutcome::SpawnFailed,
     }
 }
@@ -4141,6 +4145,15 @@ fn updater_runtime_dir() -> Result<PathBuf> {
     Ok(bundle_updater_cache_root()?.join("updater"))
 }
 
+/// The bundle updater's log. The updater creates it as it starts, before it
+/// swaps and reopens the app, which is how `service::cli_symlinks` knows a
+/// launch may be the updater's rather than the user's (#5321). Earlier releases
+/// write the same path, so do not move it.
+#[cfg(target_os = "macos")]
+pub(super) fn bundle_updater_log_path() -> Result<PathBuf> {
+    Ok(updater_runtime_dir()?.join("updater.log"))
+}
+
 /// Lockfile-backed exclusion for concurrent update attempts. Returns a
 /// guard that holds the flock until dropped. Concurrent `freenet update`
 /// invocations (e.g. tray-triggered racing with auto-update-on-exit-42)
@@ -4255,7 +4268,7 @@ fn write_updater_script() -> Result<PathBuf> {
 fn spawn_detached_updater(script: &Path, current_app: &Path, staged_app: &Path) -> Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let log_path = updater_runtime_dir()?.join("updater.log");
+    let log_path = bundle_updater_log_path()?;
     let mut cmd = Command::new("/bin/bash");
     cmd.arg(script)
         .arg(current_app)
@@ -8177,6 +8190,10 @@ done
 
     #[cfg(unix)]
     #[test]
+    #[allow(
+        deprecated,
+        reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+    )]
     fn replace_binary_unix_replaces_directly_without_backup_or_temp_leftovers() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -8262,6 +8279,10 @@ done
     }
 
     #[test]
+    #[allow(
+        deprecated,
+        reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+    )]
     fn sweep_stale_staging_temps_preserves_fresh_boundary_and_own_pid_files() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("freenet");
@@ -8459,6 +8480,10 @@ done
     }
 
     #[test]
+    #[allow(
+        deprecated,
+        reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+    )]
     fn find_binary_backup_candidates_orders_by_mtime_then_rotation_and_rejects_malformed() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("freenet.exe");

@@ -31,6 +31,17 @@ Example (systemd):
 
 WHY: systemd counts unknown exit codes as failures. After N rapid restarts
 (e.g., intentional "update needed" exit), systemd permanently stops the service.
+
+The other supervisors carry the same exit-code contract in shell and must be
+updated with the unit: the runit `finish` script
+(crates/core/src/bin/commands/service/runit.rs), the macOS launchd wrapper
+(service/macos.rs), and nix/freenet-node.sh.
+
+One deliberate difference: on exit 47 the systemd unit and the other wrappers
+never run `freenet update`, but the runit `finish` script (at its give-up cap)
+and install.sh's hand-run loop (at once) run it once before giving up, with
+FREENET_POST_STOP_EXIT_CODE set but empty, because a release can cause a 47
+itself (#6842). See `auto_update::EXIT_CODE_PORT_IN_USE`.
 ```
 
 ### WHEN implementing auto-update
@@ -105,6 +116,11 @@ only on a check that actually runs: the startup check claims AFTER its jitter,
 and the Windows/macOS run wrapper's crash-loop update (`crash_update_due`, at 3,
 6, 12, 24 and 48 consecutive failures, at most 10 minutes each) claims right
 before it runs `freenet update`. `freenet update` itself never claims (#6152).
+During an `"already in use"` port-conflict loop (not exit 43 or 47), both the
+in-process wrapper and the macOS launchd wrapper check on that same 3, 6, 12,
+24, 48 schedule with `FREENET_POST_STOP_EXIT_CODE=""` (`PostStopEnv::SupervisedNoCrash`),
+preserving `--disable-auto-update` and the supervised download budget without
+charging crash-loop probation (#6877).
 ```
 
 ### WHEN tightening security (sandbox, CSP, CORS)

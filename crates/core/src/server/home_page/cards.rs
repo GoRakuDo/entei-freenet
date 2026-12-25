@@ -1,3 +1,4 @@
+use super::known_apps::{known_app_name, named_key_html};
 use super::*;
 use crate::transport::bandwidth_history::RateSample;
 
@@ -116,6 +117,46 @@ pub(super) fn has_version_mismatch(snap: &network_status::NetworkStatusSnapshot)
         .any(|f| f.reason_html.contains("Version mismatch"))
 }
 
+/// How many connection attempts have failed, for a node with no connections.
+fn failed_connections_line(snap: &network_status::NetworkStatusSnapshot) -> String {
+    let failed = snap.connection_attempts;
+    let attempts_have = if failed == 1 {
+        "attempt has"
+    } else {
+        "attempts have"
+    };
+    format!(
+        r#"<p class="attempts">{failed} connection {attempts_have} failed since this node started {elapsed} ago. Retrying...</p>"#,
+        elapsed = format_duration(snap.elapsed_secs),
+    )
+}
+
+/// What the red banner says, on both the Apps and the Diagnostics tab: one
+/// cause and what to do about it.
+pub(super) fn trouble_help_html(snap: &network_status::NetworkStatusSnapshot) -> String {
+    if has_version_mismatch(snap) {
+        return "<span>Version mismatch: this Freenet is older than the network needs. It normally updates itself; to update now, run freenet update, or download the latest from freenet.org.</span>".to_string();
+    }
+    if snap.listening_port == 0 {
+        // `freenet local`: there is no connection to fix.
+        return "<span>This node runs in local mode, so it does not connect to other peers.</span>"
+            .to_string();
+    }
+    // The steps run from the quickest check to the most work.
+    format!(
+        r#"<div class="connect-help">
+            <strong>Unable to connect to Freenet.</strong> Your internet connection may be down, or something may be blocking UDP port <code>{port}</code>. Try these in order:
+            <ol>
+                <li>Check that this computer is online.</li>
+                <li>Allow Freenet to use UDP port <code>{port}</code> in this computer's firewall.</li>
+                <li>Forward UDP port <code>{port}</code> to this computer on your router.</li>
+            </ol>
+            Freenet keeps trying to connect in the meantime.
+        </div>"#,
+        port = snap.listening_port,
+    )
+}
+
 pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     let Some(snap) = snap else {
         return r#"<div class="card">
@@ -167,15 +208,11 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             </div>"#
             .to_string(),
         network_status::HealthLevel::Trouble => {
-            let detail = if has_version_mismatch(snap) {
-                "Version mismatch: this Freenet is older than the network needs. It normally updates itself; to update now, run freenet update, or download the latest from freenet.org."
-            } else {
-                "Unable to connect — check firewall and network settings"
-            };
+            let detail = trouble_help_html(snap);
             format!(
                 r#"<div class="health-banner health-trouble">
                     <span class="health-icon">&#x2716;</span>
-                    <span>{detail}</span>
+                    {detail}
                 </div>"#,
             )
         }
@@ -226,7 +263,10 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         String::new()
     };
 
-    // Ring stats row: connection count, hosted contracts, connection attempts
+    // Ring stats row: connection count, hosted contracts, failed attempts.
+    // `connection_attempts` is only incremented when an attempt fails (its one
+    // writer is `record_gateway_failure`, called for any peer, not only
+    // gateways), so it is labelled as failures (#5538).
     let ring_stats_html = format!(
         r#"<div class="metrics-row">
             <div class="metric-tile">
@@ -238,13 +278,13 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
                 <span class="metric-label">Hosted contracts</span>
             </div>
             <div class="metric-tile">
-                <span class="metric-value">{attempts}</span>
-                <span class="metric-label">Conn attempts</span>
+                <span class="metric-value">{failed}</span>
+                <span class="metric-label">Failed connection attempts</span>
             </div>
         </div>"#,
         conns = snap.ring_stats.connection_count,
         hosted = snap.ring_stats.hosted_contracts,
-        attempts = snap.connection_attempts,
+        failed = snap.connection_attempts,
     );
 
     // UPDATE rate-limiter stats: only shown once the limiter has seen
@@ -434,7 +474,13 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         // routinely, so one or two failures are not a verdict on the port.
         let all_failed = snap.nat_stats.looks_blocked();
         let class = if all_failed { " nat-fail" } else { "" };
-        let extra = if all_failed && !snap.gateway_only_persisting {
+        // With no peers the red banner gives the cause and the steps, so this
+        // line must not add its own advice, nor blame the port when the cause
+        // is a version mismatch.
+        let disconnected = snap.open_connections == 0;
+        let banner_gives_steps =
+            disconnected && matches!(snap.health, network_status::HealthLevel::Trouble);
+        let extra = if all_failed && !snap.gateway_only_persisting && !banner_gives_steps {
             format!(
                 r#"<p class="nat-advice">All NAT traversal attempts have failed. Try forwarding UDP port <code>{}</code> on your router.</p>"#,
                 snap.listening_port
@@ -447,7 +493,8 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         let (recent, verdict) = if snap.nat_stats.recent_attempts > 0 {
             let rs = snap.nat_stats.recent_successes;
             let ra = snap.nat_stats.recent_attempts;
-            let verdict = if rs == 0 && all_failed {
+            let verdict = if rs == 0 && all_failed && !(disconnected && has_version_mismatch(snap))
+            {
                 r#" <span class="nat-verdict nat-verdict-bad">Port may be blocked</span>"#
                     .to_string()
             } else {
@@ -468,11 +515,13 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             a = snap.nat_stats.attempts,
             recent = recent,
             verdict = verdict,
-            // Only when some attempts failed but not all, and not while the
-            // persisting gateway-only firewall warning is active: with no
-            // failures the note would describe something that did not happen,
-            // and when blocked or gateway-only it contradicts the warning.
-            note = if all_failed
+            // Only on a connected node where some attempts failed but not all,
+            // and not while the persisting gateway-only firewall warning is
+            // active: with no failures the note would describe something that
+            // did not happen, and when disconnected, blocked or gateway-only
+            // it contradicts the warning.
+            note = if disconnected
+                || all_failed
                 || snap.gateway_only_persisting
                 || snap.nat_stats.successes >= snap.nat_stats.attempts
             {
@@ -492,10 +541,33 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
     // degraded by a persisting gateway-only or blocked-NAT state. Showing
     // "(normal)" alongside a firewall or NAT warning contradicts the warning.
     let failures_html = if !snap.failures.is_empty() {
-        let mut items = String::new();
+        // A retried gateway fails the same way each time: one line per distinct
+        // failure, with a count. Once the record is full, older failures have
+        // been dropped from it, so a count is only a lower bound.
+        let or_more = if snap.failures.len() >= network_status::MAX_RECORDED_FAILURES {
+            "+"
+        } else {
+            ""
+        };
+        let mut distinct: Vec<(&network_status::FailureSnapshot, usize)> = Vec::new();
         for f in &snap.failures {
+            match distinct
+                .iter_mut()
+                .find(|(d, _)| d.address == f.address && d.reason_html == f.reason_html)
+            {
+                Some((_, count)) => *count += 1,
+                None => distinct.push((f, 1)),
+            }
+        }
+        let mut items = String::new();
+        for (f, count) in distinct {
+            let times = if count > 1 {
+                format!(" ({count}{or_more} times)")
+            } else {
+                String::new()
+            };
             items.push_str(&format!(
-                "<li><code>{}</code>: {}</li>",
+                "<li><code>{}</code>{times}: {}</li>",
                 f.address, f.reason_html
             ));
         }
@@ -517,11 +589,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             // Prominent: when disconnected or degraded (gateway-only / blocked NAT),
             // failures are actionable diagnostics rather than normal churn.
             let attempts_line = if snap.open_connections == 0 {
-                format!(
-                    r#"<p class="attempts">Attempted {attempts} connection(s) over {elapsed}. Retrying...</p>"#,
-                    attempts = snap.connection_attempts,
-                    elapsed = format_duration(snap.elapsed_secs),
-                )
+                failed_connections_line(snap)
             } else {
                 String::new()
             };
@@ -536,11 +604,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             )
         }
     } else if snap.open_connections == 0 && snap.connection_attempts > 0 {
-        format!(
-            r#"<p class="attempts">Attempted {} connection(s) over {}. Retrying...</p>"#,
-            snap.connection_attempts,
-            format_duration(snap.elapsed_secs),
-        )
+        failed_connections_line(snap)
     } else {
         String::new()
     };
@@ -603,6 +667,18 @@ const BANDWIDTH_PRESETS: &[(&str, &str, Option<u64>)] = &[
     ("Mobile / Metered", "250 KB/s", Some(250_000)),
 ];
 
+/// `age` in seconds, rounded up to what `format_duration` can show, so the
+/// period printed is never shorter than the real one. It drops the seconds from
+/// one hour up.
+fn whole_period_secs(age: std::time::Duration) -> u64 {
+    let secs = age.as_secs() + 1;
+    if secs < 3600 {
+        secs
+    } else {
+        secs.div_ceil(60) * 60
+    }
+}
+
 #[cfg(test)]
 pub fn build_transfer_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     build_transfer_card_for(snap, false)
@@ -624,9 +700,16 @@ pub(super) fn build_transfer_card_for(
 
     let ts = &snap.transport_snapshot;
 
-    let peak_tput = if ts.peak_throughput_bps > 0 {
+    // Its own row, not a note on "Uploaded": it can cover a different period,
+    // and it is the average speed of the fastest single stream rather than the
+    // peak of the upload total. Only outbound streams are recorded, here and in
+    // the row of completed and failed ones, so both say "upload".
+    let fastest_str = if ts.peak_throughput_bps > 0 {
         format!(
-            " <span class=\"transfer-detail\">(peak {}/s)</span>",
+            r#"<div class="transfer-stat">
+                <span class="transfer-label">Fastest upload</span>
+                <span class="transfer-value">{}/s</span>
+            </div>"#,
             format_bytes(ts.peak_throughput_bps)
         )
     } else {
@@ -647,29 +730,21 @@ pub(super) fn build_transfer_card_for(
         String::new()
     };
 
-    // `avg_cwnd_bytes` is `None` when no bounded window was sampled, so the
-    // row is hidden.
+    // Sampled at the end of each upload. `avg_cwnd_bytes` is `None` when no
+    // bounded window was sampled, so the row is hidden.
+    //
+    // Two figures in the snapshot are left out because no period describes
+    // them. `peak_cwnd_bytes` can be a connection's all-time peak, however long
+    // ago. `slowdowns_triggered` adds a LEDBAT connection's running total again
+    // for every upload it finishes, so it is not a count of slowdowns.
     let cwnd_str = if let Some(avg_cwnd) = ts.avg_cwnd_bytes.filter(|v| *v > 0) {
         format!(
             r#"<div class="transfer-stat">
-                <span class="transfer-label">cwnd (avg/peak/min)</span>
-                <span class="transfer-value">{avg} / {peak} / {min}</span>
+                <span class="transfer-label">cwnd (avg/min)</span>
+                <span class="transfer-value">{avg} / {min}</span>
             </div>"#,
             avg = format_bytes(avg_cwnd as u64),
-            peak = format_bytes(ts.peak_cwnd_bytes as u64),
             min = format_bytes(ts.min_cwnd_bytes as u64),
-        )
-    } else {
-        String::new()
-    };
-
-    let slowdown_str = if ts.slowdowns_triggered > 0 {
-        format!(
-            r#"<div class="transfer-stat">
-                <span class="transfer-label">LEDBAT slowdowns</span>
-                <span class="transfer-value">{s}</span>
-            </div>"#,
-            s = ts.slowdowns_triggered,
         )
     } else {
         String::new()
@@ -695,7 +770,7 @@ pub(super) fn build_transfer_card_for(
     let xfer_str = if ts.transfers_completed > 0 || ts.transfers_failed > 0 {
         format!(
             r#"<div class="transfer-stat">
-                <span class="transfer-label">Transfers (avg time)</span>
+                <span class="transfer-label">Uploads (avg time)</span>
                 <span class="transfer-value">{ok} ok / {fail} fail{avg_str}</span>
             </div>"#,
             ok = ts.transfers_completed,
@@ -738,24 +813,37 @@ pub(super) fn build_transfer_card_for(
         String::new()
     };
 
+    // The byte totals count from node start. The rows below them are reset on
+    // the telemetry worker's snapshot timer, so on a node that reports
+    // telemetry they cover a different period and need their own heading
+    // (#4860). With telemetry off nothing resets them and one heading covers
+    // every row.
+    let period_rows = format!("{xfer_str}{fastest_str}{rtt_str}{cwnd_str}");
+    let period_heading = match snap.transport_period_age {
+        Some(age) if !period_rows.is_empty() => format!(
+            r#"<h3 class="transfer-period">Recorded in the last {}</h3>"#,
+            format_duration(whole_period_secs(age))
+        ),
+        Some(_) | None => String::new(),
+    };
+
     format!(
         r#"<div class="card">
             <h2>Data Transfer</h2>
             {bandwidth}
             {cap_control}
             {totals_rows}
+            <h3 class="transfer-period">Since this node started</h3>
             <div class="transfer-stat">
                 <span class="transfer-label">Uploaded</span>
-                <span class="transfer-value">{uploaded}{peak_tput}</span>
+                <span class="transfer-value">{uploaded}</span>
             </div>
             <div class="transfer-stat">
                 <span class="transfer-label">Downloaded</span>
                 <span class="transfer-value">{downloaded}</span>
             </div>
-            {xfer_str}
-            {rtt_str}
-            {cwnd_str}
-            {slowdown_str}
+            {period_heading}
+            {period_rows}
         </div>"#,
         bandwidth = bandwidth_section(
             &snap.bandwidth_history,
@@ -766,18 +854,16 @@ pub(super) fn build_transfer_card_for(
         cap_control = cap_control,
         totals_rows = totals_rows,
         uploaded = format_bytes(snap.bytes_uploaded),
-        peak_tput = peak_tput,
         downloaded = format_bytes(snap.bytes_downloaded),
-        xfer_str = xfer_str,
-        rtt_str = rtt_str,
-        cwnd_str = cwnd_str,
-        slowdown_str = slowdown_str,
     )
 }
 
 /// One-time telemetry opt-in prompt for existing users upgrading to the
 /// opt-in default (#6516). Shown only on local (non-hosted) nodes until
 /// the user answers or dismisses it, or if telemetry is already enabled.
+///
+/// Held back while the banner says the node is connecting or cannot connect,
+/// so the request never competes with a problem the user has to fix first.
 pub(super) fn build_telemetry_prompt_for(
     snap: &Option<network_status::NetworkStatusSnapshot>,
     hosted: bool,
@@ -788,6 +874,12 @@ pub(super) fn build_telemetry_prompt_for(
     let Some(snap) = snap else {
         return String::new();
     };
+    match snap.health {
+        network_status::HealthLevel::Healthy | network_status::HealthLevel::Degraded => {}
+        network_status::HealthLevel::Connecting | network_status::HealthLevel::Trouble => {
+            return String::new();
+        }
+    }
     let t = snap.telemetry_control;
     if !t.configurable || t.prompted || t.running_enabled || t.saved_enabled {
         return String::new();
@@ -1415,7 +1507,7 @@ pub fn build_ring_svg(
             "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2.5\" class=\"ring-hosted\"><title>{title}</title></circle>",
             x = kx,
             y = ky,
-            title = html_escape(&format!("{} (hosted)", &c.key_short)),
+            title = html_escape(&format!("{} (hosted)", c.key_short)),
         )
         .ok();
     }
@@ -1812,7 +1904,15 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     const MAX_ROWS: usize = 20;
     let next_victim_idx = h.contracts.iter().position(|c| c.eviction_eligible);
     let mut rows = String::new();
-    for (i, c) in h.contracts.iter().take(MAX_ROWS).enumerate() {
+    // Known apps are listed wherever they rank, so the cut never drops the
+    // contracts a reader can recognise by name.
+    let listed: Vec<_> = h
+        .contracts
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| *i < MAX_ROWS || known_app_name(&c.key_full).is_some())
+        .collect();
+    for &(i, c) in &listed {
         let next_badge = if Some(i) == next_victim_idx {
             r#" <span class="hz-badge hz-next" title="First eviction-eligible contract (not pinned by a local client or downstream subscriber) in the sweep's order — the over-budget sweep would evict this one first.">next to evict</span>"#
         } else {
@@ -1844,9 +1944,9 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
             r#" <span class="fresh-pill use-active" title="Pinned by a local client or downstream subscriber. The sweep evicts these last, regardless of this row's position.">in use</span>"#
         };
         rows.push_str(&format!(
-            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link"><code>{short}</code></a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button>{next}{pin}</td><td class="right" data-sort="{seq}">{recency}</td><td class="right" data-sort="{size}">{size_fmt}</td><td class="right" data-sort="{reads}">{reads}</td></tr>"#,
+            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link">{named_key}</a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button>{next}{pin}</td><td class="right" data-sort="{seq}">{recency}</td><td class="right" data-sort="{size}">{size_fmt}</td><td class="right" data-sort="{reads}">{reads}</td></tr>"#,
             full = html_escape(&c.key_full),
-            short = html_escape(&c.key_short),
+            named_key = named_key_html(&c.key_full, &c.key_short),
             next = next_badge,
             pin = pin_badge,
             seq = c.recency_seq,
@@ -1857,10 +1957,17 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         ));
     }
     let shown = (h.contracts.len()).min(MAX_ROWS);
-    let footer = if (h.contract_count as usize) > shown {
+    let added = listed.len() - shown;
+    let footer = if (h.contract_count as usize) > listed.len() {
+        let added = if added > 0 {
+            format!(", plus {added} from the Apps tab")
+        } else {
+            String::new()
+        };
         format!(
-            r#"<p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">Showing {shown} of {total} hosted contracts, lowest unified net score first (recency tiebreak shown). That recency clock is set by a real GET or PUT and also when a contract loses its last subscriber. Contracts with a local client or downstream subscriber sit in higher priority tiers and are evicted last, so this table reflects the eviction order only among contracts with no subscribers.</p>"#,
+            r#"<p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">Showing {shown} of {total} hosted contracts, lowest unified net score first (recency tiebreak shown){added}. That recency clock is set by a real GET or PUT and also when a contract loses its last subscriber. Contracts with a local client or downstream subscriber sit in higher priority tiers and are evicted last, so this table reflects the eviction order only among contracts with no subscribers.</p>"#,
             shown = shown,
+            added = added,
             total = h.contract_count,
         )
     } else {
@@ -2043,24 +2150,28 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
 }
 
 /// Contract ban-list card (#4302). Surfaces the canonical
-/// `Ring::contract_ban_list` so operators can see whether the Phase 7
-/// hardening mechanism is catching abusers or sitting idle.
+/// `Ring::contract_ban_list` so operators can see which contracts this node
+/// refuses, and why.
 ///
 /// Two concrete asks from the issue: a count tile ("N contracts on ban
 /// list") and a per-entry list (key, reason, time remaining). The
 /// governance-state-machine drill-down is deferred (the ban list stores
 /// only the current entry, not the transition history that led to it).
 ///
-/// The card is rendered whenever a snapshot exists — including when the
-/// list is empty — so an idle-but-active mechanism is distinguishable
-/// from one that isn't wired. Every value here comes from the ban list's
-/// own accessors via the provider closure; nothing is invented at render
-/// time.
+/// The card is hidden while the list is empty, which today is always: only
+/// tests call `ContractBanList::ban` (the governance reaper that used to is
+/// gone, and the operator command in #4274 is not built). It used to render
+/// regardless and call the mechanism "active and currently idle" (#4830).
+/// Every value here comes from the ban list's own accessors via the provider
+/// closure; nothing is invented at render time.
 pub fn build_ban_list_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     let Some(snap) = snap else {
         return String::new();
     };
     let b = &snap.ban_list;
+    if b.entries.is_empty() {
+        return String::new();
+    }
 
     let plural = |n: usize| if n == 1 { "contract" } else { "contracts" };
 
@@ -2081,10 +2192,7 @@ pub fn build_ban_list_card(snap: &Option<network_status::NetworkStatusSnapshot>)
         String::new()
     };
 
-    let body = if b.entries.is_empty() {
-        r#"<p class="empty" style="margin: 0.6rem 0.9rem;">No contracts banned. The mechanism is active and currently idle.</p>"#
-            .to_string()
-    } else {
+    let body = {
         let mut rows = String::new();
         for e in &b.entries {
             let reason_txt = match e.reason {
@@ -2179,9 +2287,9 @@ pub fn build_contracts_card(snap: &Option<network_status::NetworkStatusSnapshot>
         // Sort healthiest-first: freshness weighs more than in-use demand.
         let fresh_sort = (c.is_receiving_updates as u8) * 2 + (c.in_use as u8);
         rows.push_str(&format!(
-            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link"><code>{short}</code></a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button></td><td data-sort="{fresh_sort}"><span class="fresh-pill {fresh_class}">{fresh_label}</span> <span class="fresh-pill {use_class}">{use_label}</span></td><td data-sort="{sub_secs}">{subscribed}</td><td data-sort="{last_sort}">{last_update}</td></tr>"#,
+            r#"<tr><td title="{full}" data-sort="{full}"><a href="/contract/{full}" class="key-link">{named_key}</a><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button></td><td data-sort="{fresh_sort}"><span class="fresh-pill {fresh_class}">{fresh_label}</span> <span class="fresh-pill {use_class}">{use_label}</span></td><td data-sort="{sub_secs}">{subscribed}</td><td data-sort="{last_sort}">{last_update}</td></tr>"#,
             full = html_escape(&c.key_full),
-            short = html_escape(&c.key_short),
+            named_key = named_key_html(&c.key_full, &c.key_short),
             fresh_sort = fresh_sort,
             fresh_class = fresh_class,
             fresh_label = fresh_label,
@@ -2272,9 +2380,9 @@ pub fn build_ops_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> S
         put = op_cell("PUT", ops.puts.0, ops.puts.1),
         update = update_cell,
         subscribe = {
-            // Show active subscription count as primary metric since the cumulative
-            // operation count includes periodic lease renewals (every 2 min per contract)
-            // which inflates the number and confuses users.
+            // Show the active subscription count as the primary metric. The
+            // operation count is client SUBSCRIBE requests only: lease renewals
+            // and sub-operations are not recorded (see `record_op_result`).
             let active = snap.contracts.len() as u32;
             let total_ops = ops.subscribes.0.saturating_add(ops.subscribes.1);
             if total_ops > 0 {

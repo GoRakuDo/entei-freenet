@@ -158,6 +158,30 @@ fn grant_outcome(lookup: GrantLookup) -> Result<LiveGrant, TokenCheck> {
 /// overhead.
 const WEBSOCKET_PING_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long a client may leave a ping unanswered, sending nothing else either,
+/// before the node closes the connection (#5922).
+///
+/// Browsers and tungstenite clients answer pings by themselves while they are
+/// reading, so this only ends connections whose client is gone, hung or
+/// suspended. A client the OS suspended for longer reconnects when it resumes.
+/// The deadline is checked when a ping is due, so the close comes up to one
+/// [`WEBSOCKET_PING_INTERVAL`] later.
+///
+/// It is ten pings, not two or three, because of large uploads. Browsers send a
+/// WebSocket message as one frame, a pong cannot be sent in the middle of a
+/// frame, and the node sees nothing of a frame until all of it has arrived. A
+/// client uploading a big contract over a slow link therefore looks idle until
+/// it finishes. Five minutes, the same allowance [`WS_STREAM_TIMEOUT`] gives a
+/// large response, lets the largest message the node accepts
+/// ([`WEBSOCKET_MAX_MESSAGE_SIZE`]) through at about 3 Mbit/s.
+///
+/// A native client that is alive but stops taking responses for longer than the
+/// deadline is closed too: `freenet-stdlib`'s request handler waits on a
+/// response channel of capacity 1 and does not poll the socket meanwhile, so it
+/// answers no pings.
+const WEBSOCKET_CLIENT_IDLE_DEADLINE: Duration =
+    Duration::from_secs(10 * WEBSOCKET_PING_INTERVAL.as_secs());
+
 /// Most bytes one read syscall on a client WebSocket takes, and so the most
 /// tungstenite zero-fills before each read attempt (see `configure_upgrade`).
 /// 16 KiB holds any ordinary request in one read; larger frames just take more
@@ -422,6 +446,7 @@ use crate::{
 
 use super::{ClientError, ClientEventsProxy, ClientId, ConnectionScope, HostResult, OpenRequest};
 use crate::client_events::user_op_rate_limit::UserOpRateLimiter;
+use crate::contract::delegate_capabilities::is_extension_origin;
 use crate::server::client_api::OriginContractMap;
 use crate::server::client_api::app_grants::{
     AppGrantState, GrantLookup, LiveGrant, LiveGrantGuard, redact_uri_for_log,
@@ -1331,12 +1356,92 @@ pub(crate) fn decide_user_token(
     }
 }
 
-/// Whether the connection's auth token came from the `Authorization: Bearer`
-/// header (as opposed to the `authToken` query parameter). Set by
-/// [`connection_info`]; a native app grant (#5264) is honoured only from the
-/// header.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AuthTokenFromHeader(pub(crate) bool);
+/// Where the connection's auth token came from. Set by [`connection_info`].
+#[derive(Clone, Debug)]
+pub(crate) struct UpgradeTokenSource {
+    /// The token came from the `Authorization: Bearer` header (as opposed to
+    /// the `authToken` query parameter). A native app grant (#5264) is
+    /// honoured only from the header.
+    pub(crate) from_header: bool,
+    /// The upgrade has a browser extension's `Origin` (#6861) and presented
+    /// its token as the grant subprotocol; such an upgrade is opened only for
+    /// a grant bound to that origin.
+    pub(crate) extension: Option<ExtensionUpgrade>,
+}
+
+/// Prefix of the WebSocket subprotocol that carries a browser extension's
+/// grant token (#6861): `freenet-grant.<token>`. A browser cannot set an
+/// `Authorization` header on a WebSocket, but it can name subprotocols, and
+/// the token (base58) is valid RFC 6455 subprotocol syntax.
+pub(crate) const GRANT_SUBPROTOCOL_PREFIX: &str = "freenet-grant.";
+
+/// Longest token accepted in the grant subprotocol. Issued tokens are 32
+/// bytes in base58 (at most 44 characters).
+const MAX_SUBPROTOCOL_TOKEN_LEN: usize = 128;
+
+/// A WebSocket upgrade whose `Origin` is a browser extension's (#6861). Set by
+/// [`connection_info`] only after it found exactly one well-formed grant
+/// subprotocol and no other token; [`websocket_commands`] then opens the
+/// connection only for a stored grant bound to exactly this origin.
+///
+/// `Debug` is redacted like [`AuthToken`]'s: the token is a credential.
+#[derive(Clone)]
+pub(crate) struct ExtensionUpgrade {
+    origin: String,
+    token: AuthToken,
+}
+
+impl ExtensionUpgrade {
+    /// The grant subprotocol, as the node echoes it on success.
+    fn protocol(&self) -> String {
+        format!("{GRANT_SUBPROTOCOL_PREFIX}{}", self.token.as_str())
+    }
+}
+
+impl std::fmt::Debug for ExtensionUpgrade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtensionUpgrade")
+            .field("origin", &self.origin)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Read an extension upgrade's grant token from its subprotocols, or say why
+/// the upgrade is refused. The token must arrive ONLY as the grant
+/// subprotocol: a query-string token (where shell-page tokens travel) or an
+/// `Authorization` header on an extension upgrade is refused, so an extension
+/// can never present a shell-page token or a native client's grant.
+fn extension_upgrade_from(
+    headers: &axum::http::HeaderMap,
+    origin: &str,
+    query_token_present: bool,
+) -> Result<ExtensionUpgrade, &'static str> {
+    if query_token_present || headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return Err("a browser extension presents its grant only as the freenet-grant subprotocol");
+    }
+    let mut grants = headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|p| p.starts_with(GRANT_SUBPROTOCOL_PREFIX));
+    let (Some(protocol), None) = (grants.next(), grants.next()) else {
+        return Err("a browser extension needs exactly one freenet-grant subprotocol");
+    };
+    let token = &protocol[GRANT_SUBPROTOCOL_PREFIX.len()..];
+    if token.is_empty()
+        || token.len() > MAX_SUBPROTOCOL_TOKEN_LEN
+        || !token.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err("malformed freenet-grant subprotocol");
+    }
+    Ok(ExtensionUpgrade {
+        origin: origin.to_string(),
+        token: AuthToken::from(token.to_string()),
+    })
+}
 
 async fn connection_info(
     Query(ConnectionInfo {
@@ -1414,9 +1519,30 @@ async fn connection_info(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
+    let mut extension_upgrade: Option<ExtensionUpgrade> = None;
     if is_ws_upgrade {
         if let Some(origin) = req.headers().get(axum::http::header::ORIGIN) {
             if let Ok(origin_str) = origin.to_str() {
+                // A browser extension's origin (#6861) is never trusted by its
+                // scheme: it goes on only with a grant subprotocol, and
+                // `websocket_commands` opens it only for a stored grant bound
+                // to exactly this origin. Checked before `is_origin_trusted`,
+                // so no other policy (such as an allowed host) can admit an
+                // extension without a grant.
+                if is_extension_origin(origin_str) {
+                    match extension_upgrade_from(req.headers(), origin_str, auth_token_q.is_some())
+                    {
+                        Ok(upgrade) => extension_upgrade = Some(upgrade),
+                        Err(reason) => {
+                            tracing::info!(
+                                origin = origin_str,
+                                reason,
+                                "Rejected a browser extension WebSocket upgrade"
+                            );
+                            return (StatusCode::FORBIDDEN, reason).into_response();
+                        }
+                    }
+                } else
                 // A browser always sends `Origin` on a WebSocket handshake.
                 // Accept only when the ORIGIN is trusted: a loopback origin
                 // (any port; a local dev server is a local process that could
@@ -1606,9 +1732,18 @@ async fn connection_info(
         req.extensions_mut().insert(client_source);
     }
     req.extensions_mut().insert(encoding_protoc);
+    // An extension upgrade carries its token only in `ExtensionUpgrade`
+    // (and `extension_upgrade_from` refused any other token).
+    let auth_token = if extension_upgrade.is_some() {
+        None
+    } else {
+        auth_token
+    };
     req.extensions_mut().insert(auth_token);
-    req.extensions_mut()
-        .insert(AuthTokenFromHeader(token_from_header));
+    req.extensions_mut().insert(UpgradeTokenSource {
+        from_header: token_from_header,
+        extension: extension_upgrade,
+    });
     req.extensions_mut().insert(user_context);
     req.extensions_mut().insert(connection_scope);
     // `streaming` query parameter is accepted but ignored — streaming is now
@@ -1651,7 +1786,9 @@ async fn websocket_commands(
     // token. OPTIONAL: only `serve_client_api_in_impl` installs it on the
     // WebSocket routes, so standalone test routers honour no grants.
     app_grants: Option<Extension<AppGrantState>>,
-    token_from_header: Option<Extension<AuthTokenFromHeader>>,
+    // Where the token came from, including a browser extension's grant
+    // subprotocol (#6861).
+    token_source: Option<Extension<UpgradeTokenSource>>,
     // Hosted active-user cap (#5773). OPTIONAL: installed only on a hosted
     // node with the cap on, so absence admits every connection.
     hosted_admission: Option<
@@ -1662,6 +1799,66 @@ async fn websocket_commands(
     client_source: Option<Extension<crate::server::client_api::hosted_admission::ClientSource>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    let app_grants = app_grants.map(|Extension(g)| g);
+    // A browser extension's upgrade (#6861) is decided FIRST, before the
+    // hosted-node and admission checks and before the upgrade, so every
+    // refusal is a plain 403 the extension can see. The same gate as a
+    // native header token (`grant_gate_kind`: a non-hosted node that serves
+    // grants, a local connection, a loopback `Host`, no forwarding headers),
+    // and the grant must be bound to exactly this origin.
+    let mut ws = ws;
+    let mut extension_grant: Option<(AuthToken, LiveGrant)> = None;
+    let (token_from_header, extension_upgrade) = match token_source {
+        Some(Extension(source)) => (source.from_header, source.extension),
+        None => (false, None),
+    };
+    if let Some(upgrade) = extension_upgrade {
+        // `token_from_header: true`: the subprotocol is the extension's
+        // counterpart of the native client's header, and this keeps both
+        // kinds of grant on one tested decision.
+        let may_use_grant = grant_gate_kind(GrantGateInputs {
+            has_grant_state: app_grants.is_some(),
+            hosted: hosted_mode.0,
+            token_from_header: true,
+            headers_allow_grant: upgrade_may_use_grant(&headers),
+            connection_scope,
+        }) == GrantGateKind::Applies;
+        let Some(grants) = app_grants.as_ref().filter(|_| may_use_grant) else {
+            return (
+                StatusCode::FORBIDDEN,
+                "browser extensions can connect only directly over loopback to a node that serves app grants",
+            )
+                .into_response();
+        };
+        match grants
+            .resolve_extension_connection(&upgrade.token, &upgrade.origin)
+            .await
+        {
+            GrantLookup::Granted(grant) => {
+                tracing::debug!(contract_id = %grant.contract_id, "Browser extension connected with an app grant");
+                ws = ws.protocols([upgrade.protocol()]);
+                extension_grant = Some((upgrade.token, grant));
+            }
+            GrantLookup::NotFound => {
+                tracing::info!(
+                    origin = %upgrade.origin,
+                    "Rejected a browser extension WebSocket upgrade: no approved grant for this extension"
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    "this browser extension has no approved grant on this node",
+                )
+                    .into_response();
+            }
+            GrantLookup::Unavailable => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "app grants cannot be checked right now; retry",
+                )
+                    .into_response();
+            }
+        }
+    }
     // A hosted node serves its client API only to a connection that presented
     // a user token: every request on it runs under that user's namespace, and
     // a connection without one would run under the node's own `Local` scope,
@@ -1707,12 +1904,11 @@ async fn websocket_commands(
     // connection classified as local, the only kind that can carry an attested
     // app identity. Anything else skips the lookup entirely: no store read, no
     // live registration.
-    let app_grants = app_grants.map(|Extension(g)| g);
     let grant_gate = match (
         grant_gate_kind(GrantGateInputs {
             has_grant_state: app_grants.is_some(),
             hosted: hosted_mode.0,
-            token_from_header: token_from_header.is_some_and(|Extension(h)| h.0),
+            token_from_header,
             headers_allow_grant: upgrade_may_use_grant(&headers),
             connection_scope,
         }),
@@ -1730,7 +1926,12 @@ async fn websocket_commands(
         let mut live_grant: Option<LiveGrantGuard> = None;
         // Get the data we need from the DashMap
         // Track whether a token was provided but is invalid (stale/expired)
-        let (auth_and_instance, token_check) = if let Some(token) = auth_token.as_ref() {
+        let (auth_and_instance, token_check) = if let Some((token, grant)) = extension_grant {
+            // A browser extension's grant (#6861), resolved before the
+            // upgrade. From here on it is a native grant connection.
+            live_grant = Some(grant.guard);
+            (Some((token, grant.contract_id)), TokenCheck::Valid)
+        } else if let Some(token) = auth_token.as_ref() {
             // Tokens are credentials: never log them (`AuthToken`'s Debug is
             // redacted, and nothing here prints the raw value).
             let grant = if let Some(mut entry) = origin_contracts.get_mut(token) {
@@ -1812,9 +2013,17 @@ async fn websocket_commands(
 
         // Only evaluate auth_and_instance for trace when trace is enabled
         if tracing::enabled!(tracing::Level::TRACE) {
-            tracing::trace!(protoc = ?ws.protocol(), ?auth_and_instance, "websocket connection established");
+            // Not the subprotocol itself: an extension's carries its token.
+            tracing::trace!(
+                subprotocol = ws.protocol().is_some(),
+                ?auth_and_instance,
+                "websocket connection established"
+            );
         } else {
-            tracing::trace!(protoc = ?ws.protocol(), "websocket connection established");
+            tracing::trace!(
+                subprotocol = ws.protocol().is_some(),
+                "websocket connection established"
+            );
         }
         if let Err(error) = websocket_interface(
             rs.clone(),
@@ -1864,6 +2073,31 @@ fn configure_upgrade(ws: WebSocketUpgrade) -> WebSocketUpgrade {
     ws.max_message_size(WEBSOCKET_MAX_MESSAGE_SIZE)
         .max_frame_size(WEBSOCKET_MAX_MESSAGE_SIZE)
         .read_buffer_size(WEBSOCKET_READ_BUFFER_SIZE)
+}
+
+/// Whether the client has left a ping unanswered for
+/// [`WEBSOCKET_CLIENT_IDLE_DEADLINE`]. `unanswered_ping` is when the oldest ping
+/// with no frame from the client since was sent.
+///
+/// The connection loop reads nothing while it is busy with one request or
+/// response, which can take minutes. Two things keep that time from counting
+/// against a live client: the clock starts at a ping rather than at the
+/// client's last frame, so a client that was never asked is never late, and a
+/// frame that has arrived but was not read yet counts as an answer. The peek
+/// leaves that frame in place for the loop to read.
+fn client_ignored_pings<S>(
+    client_stream: &mut futures::stream::Peekable<S>,
+    unanswered_ping: Option<tokio::time::Instant>,
+) -> bool
+where
+    S: futures::Stream + Unpin,
+{
+    unanswered_ping.is_some_and(|sent| sent.elapsed() >= WEBSOCKET_CLIENT_IDLE_DEADLINE)
+        // `unconstrained`: a spent tokio coop budget would make a waiting frame
+        // look absent.
+        && tokio::task::unconstrained(std::pin::Pin::new(client_stream).peek())
+            .now_or_never()
+            .is_none()
 }
 
 /// Send a synthetic Disconnect to the node so subscription cleanup always runs.
@@ -1926,7 +2160,9 @@ async fn websocket_interface(
 ) -> anyhow::Result<()> {
     let (mut response_rx, client_id, evicted) =
         new_client_connection(&request_sender, auth_token.clone()).await?;
-    let (mut server_sink, mut client_stream) = ws.split();
+    let (mut server_sink, client_stream) = ws.split();
+    // Peekable for `client_ignored_pings`.
+    let mut client_stream = client_stream.peekable();
 
     // Stamp last-activity on CONNECT (#4561, inactive-user TTL): a fresh
     // connection from a hosted user is activity, so refresh their `.last_seen`
@@ -2059,8 +2295,14 @@ async fn websocket_interface(
 
     // Create ping interval to keep connection alive and prevent idle timeout
     let mut ping_interval = tokio::time::interval(WEBSOCKET_PING_INTERVAL);
+    // After the loop was busy for several intervals, send one ping, not one per
+    // interval missed.
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Don't send ping immediately on connection, wait for first interval
     ping_interval.tick().await;
+    // When the oldest ping the client has not reacted to was sent. Any frame
+    // from the client clears it, not only a pong.
+    let mut unanswered_ping: Option<tokio::time::Instant> = None;
 
     loop {
         // IMPORTANT: Only cancellation-safe futures (recv, next, tick) go inside the
@@ -2093,6 +2335,7 @@ async fn websocket_interface(
                     }
                     Ok(v) => v,
                 };
+                unanswered_ping = None;
                 // The select is unbiased, so a request already pipelined behind
                 // a revocation or slow-reader eviction can win the race. Never
                 // act on it.
@@ -2249,8 +2492,26 @@ async fn websocket_interface(
                 close_revoked_grant(&mut server_sink).await;
                 return Ok(());
             }
-            // Send periodic pings to keep connection alive and prevent idle timeout
+            // Send periodic pings to keep connection alive and prevent idle
+            // timeout, and close the connection of a client that has stopped
+            // answering them (#5922). Checked here rather than in a timer
+            // branch of its own, which would add wake-ups (#5795).
             _ = ping_interval.tick() => {
+                if client_ignored_pings(&mut client_stream, unanswered_ping) {
+                    tracing::info!(
+                        %client_id,
+                        deadline_secs = WEBSOCKET_CLIENT_IDLE_DEADLINE.as_secs(),
+                        "Closing a WebSocket connection whose client stopped answering pings"
+                    );
+                    notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
+                    if grant_revoked.is_cancelled() {
+                        close_revoked_grant(&mut server_sink).await;
+                    } else if let Err(e) = send_ws_close(&mut server_sink, None).await {
+                        tracing::debug!(error = %e, "Failed to send WebSocket close frame to an unresponsive client");
+                    }
+                    return Ok(());
+                }
+                unanswered_ping.get_or_insert_with(tokio::time::Instant::now);
                 tracing::trace!(%client_id, "sending WebSocket ping to keep connection alive");
                 if let Err(err) = send_ws_frame(&mut server_sink, Message::Ping(vec![].into()), &evicted, &grant_revoked).await {
                     tracing::debug!(%client_id, %err, "ping failed, connection dead");
@@ -4393,8 +4654,8 @@ mod tests {
         use axum::{Extension, Router, body::Body, http::Request, http::StatusCode, routing::get};
         use tower::ServiceExt;
 
-        async fn handler(Extension(from_header): Extension<AuthTokenFromHeader>) -> String {
-            from_header.0.to_string()
+        async fn handler(Extension(source): Extension<UpgradeTokenSource>) -> String {
+            source.from_header.to_string()
         }
         let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
             crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
@@ -5064,6 +5325,506 @@ mod tests {
             .await,
             Some(AUTH_TOKEN_NOT_USABLE_HERE_CLOSE_CODE),
             "a header token on a hosted node"
+        );
+    }
+
+    const EXT_CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+    const EXT_FIREFOX: &str = "moz-extension://12345678-1234-4abc-8def-1234567890ab";
+
+    /// `connection_info` lets a browser extension's upgrade (#6861) on only
+    /// with exactly one well-formed grant subprotocol and no other token, and
+    /// never treats an extension origin as trusted by itself.
+    #[tokio::test]
+    async fn extension_upgrade_needs_exactly_one_grant_subprotocol() {
+        use axum::{Extension, Router, body::Body, http::Request, http::StatusCode, routing::get};
+        use tower::ServiceExt;
+
+        async fn handler(
+            Extension(source): Extension<UpgradeTokenSource>,
+            Extension(auth): Extension<Option<AuthToken>>,
+        ) -> String {
+            format!(
+                "{}|{}|{}",
+                source
+                    .extension
+                    .as_ref()
+                    .map_or("-".to_string(), |e| e.origin.clone()),
+                source
+                    .extension
+                    .as_ref()
+                    .map_or("-".to_string(), ExtensionUpgrade::protocol),
+                auth.is_some()
+            )
+        }
+        let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
+            crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
+        );
+        let router = Router::new()
+            .route("/v1/contract/command", get(handler))
+            .layer(axum::middleware::from_fn(connection_info))
+            .layer(Extension(crate::server::HostedMode(false)))
+            .layer(Extension(allowed_hosts))
+            .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+
+        async fn call(
+            router: &Router,
+            origin: &str,
+            protocols: &[&str],
+            extra: &[(&str, &str)],
+            query: &str,
+        ) -> (StatusCode, String) {
+            let mut builder = Request::builder()
+                .uri(format!(
+                    "/v1/contract/command?encodingProtocol=native{query}"
+                ))
+                .header("host", "127.0.0.1:7509")
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .header("origin", origin);
+            for p in protocols {
+                builder = builder.header("sec-websocket-protocol", *p);
+            }
+            for (k, v) in extra {
+                builder = builder.header(*k, *v);
+            }
+            let resp = router
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        let max_len_proto = format!(
+            "{GRANT_SUBPROTOCOL_PREFIX}{}",
+            "a".repeat(MAX_SUBPROTOCOL_TOKEN_LEN)
+        );
+        let over_max_len_proto = format!(
+            "{GRANT_SUBPROTOCOL_PREFIX}{}",
+            "a".repeat(MAX_SUBPROTOCOL_TOKEN_LEN + 1)
+        );
+        assert_eq!(
+            call(&router, EXT_CHROME, &["freenet-grant.Abc123"], &[], "").await,
+            (
+                StatusCode::OK,
+                format!("{EXT_CHROME}|freenet-grant.Abc123|false")
+            ),
+            "the token travels only in the extension upgrade, never as an auth token"
+        );
+        assert_eq!(
+            call(&router, EXT_CHROME, &["freenet-grant.a"], &[], "").await,
+            (
+                StatusCode::OK,
+                format!("{EXT_CHROME}|freenet-grant.a|false")
+            ),
+            "minimum 1-character grant token is accepted"
+        );
+        assert_eq!(
+            call(&router, EXT_CHROME, &[max_len_proto.as_str()], &[], "").await,
+            (
+                StatusCode::OK,
+                format!("{EXT_CHROME}|{max_len_proto}|false")
+            ),
+            "grant token of exactly MAX_SUBPROTOCOL_TOKEN_LEN (128) characters is accepted"
+        );
+        assert_eq!(
+            call(
+                &router,
+                EXT_FIREFOX,
+                &["other, freenet-grant.Abc123"],
+                &[],
+                ""
+            )
+            .await
+            .0,
+            StatusCode::OK,
+            "other subprotocols alongside are allowed"
+        );
+        for (why, protocols, extra, query) in [
+            ("no subprotocol", &[][..], &[][..], ""),
+            (
+                "two grants",
+                &["freenet-grant.a, freenet-grant.b"][..],
+                &[][..],
+                "",
+            ),
+            (
+                "two grant headers",
+                &["freenet-grant.a", "freenet-grant.b"][..],
+                &[][..],
+                "",
+            ),
+            ("empty token", &["freenet-grant."][..], &[][..], ""),
+            (
+                "token over MAX_SUBPROTOCOL_TOKEN_LEN (129)",
+                &[over_max_len_proto.as_str()][..],
+                &[][..],
+                "",
+            ),
+            ("not base58", &["freenet-grant.a_b"][..], &[][..], ""),
+            (
+                "query-string token",
+                &["freenet-grant.Abc123"][..],
+                &[][..],
+                "&authToken=shell-page-token",
+            ),
+            (
+                "authorization header",
+                &["freenet-grant.Abc123"][..],
+                &[("authorization", "Bearer Abc123")][..],
+                "",
+            ),
+        ] {
+            assert_eq!(
+                call(&router, EXT_CHROME, protocols, extra, query).await.0,
+                StatusCode::FORBIDDEN,
+                "{why}"
+            );
+        }
+        // Non-UTF-8 Sec-WebSocket-Protocol values are ignored (not parsed as
+        // a valid grant subprotocol) and rejected with 403.
+        let non_utf8_req = Request::builder()
+            .uri("/v1/contract/command?encodingProtocol=native")
+            .header("host", "127.0.0.1:7509")
+            .header("upgrade", "websocket")
+            .header("connection", "Upgrade")
+            .header("origin", EXT_CHROME)
+            .header(
+                axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+                axum::http::HeaderValue::from_bytes(b"freenet-grant.\xff").unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let non_utf8_resp = router.clone().oneshot(non_utf8_req).await.unwrap();
+        assert_eq!(
+            non_utf8_resp.status(),
+            StatusCode::FORBIDDEN,
+            "non-UTF-8 Sec-WebSocket-Protocol header must be refused"
+        );
+        // Not an extension origin: the ordinary origin policy refuses it.
+        assert_eq!(
+            call(
+                &router,
+                "chrome-extension://short",
+                &["freenet-grant.Abc123"],
+                &[],
+                ""
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        // A page origin's subprotocol is not an extension upgrade.
+        assert_eq!(
+            call(
+                &router,
+                "http://127.0.0.1:7509",
+                &["freenet-grant.Abc123"],
+                &[],
+                ""
+            )
+            .await,
+            (StatusCode::OK, "-|-|false".to_string())
+        );
+    }
+
+    #[test]
+    fn extension_upgrade_debug_does_not_print_the_token() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+            "freenet-grant.SecretToken123".parse().unwrap(),
+        );
+        let upgrade = extension_upgrade_from(&headers, EXT_CHROME, false).unwrap();
+        assert_eq!(upgrade.protocol(), "freenet-grant.SecretToken123");
+        let source = UpgradeTokenSource {
+            from_header: false,
+            extension: Some(upgrade),
+        };
+        let dbg = format!("{source:?}");
+        assert!(!dbg.contains("SecretToken123"), "{dbg}");
+        assert!(dbg.contains(EXT_CHROME), "{dbg}");
+    }
+
+    /// A browser extension's upgrade (#6861) through the real client-API
+    /// composition: opened, with the subprotocol echoed and the granted app
+    /// attested, only for a grant bound to exactly its origin; refused with a
+    /// plain 403 (or 503) before the upgrade in every other case.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn extension_grant_upgrade_through_the_real_router() {
+        use crate::contract::delegate_capabilities::{
+            AppIdentity, DelegateCapabilities, GrantToken, MemoryCapabilityStorage,
+        };
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = crate::config::WebsocketApiConfig {
+            address: std::net::Ipv4Addr::LOCALHOST.into(),
+            port,
+            ..Default::default()
+        };
+        let (gw, mut proxy) =
+            crate::server::serve_client_api_with_listener_for_unit_test(config, listener)
+                .await
+                .unwrap();
+        let (opened_tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(req) = proxy.recv().await {
+                if matches!(
+                    *req.request,
+                    ClientRequest::ContractOp(ContractRequest::Get { .. })
+                ) && opened_tx.send(req.origin_contract).is_err()
+                {
+                    continue;
+                }
+            }
+        });
+        let local = format!("127.0.0.1:{port}");
+
+        /// Try an extension upgrade. `Ok` with the echoed subprotocol and the
+        /// socket, or `Err` with the HTTP status of the refusal.
+        async fn upgrade(
+            port: u16,
+            host: &str,
+            origin: &str,
+            token: &str,
+            extra: &[(&str, &str)],
+            query: &str,
+        ) -> Result<
+            (
+                Option<String>,
+                tokio_tungstenite::WebSocketStream<
+                    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+                >,
+            ),
+            u16,
+        > {
+            let url =
+                format!("ws://127.0.0.1:{port}/v1/contract/command?encodingProtocol=native{query}");
+            let mut request = url.as_str().into_client_request().unwrap();
+            let h = request.headers_mut();
+            h.insert(axum::http::header::HOST, host.parse().unwrap());
+            h.insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+            h.insert(
+                axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+                format!("{GRANT_SUBPROTOCOL_PREFIX}{token}")
+                    .parse()
+                    .unwrap(),
+            );
+            for (k, v) in extra {
+                h.insert(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    v.parse().unwrap(),
+                );
+            }
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio_tungstenite::connect_async(request),
+            )
+            .await
+            .expect("connect timed out")
+            {
+                Ok((socket, resp)) => Ok((
+                    resp.headers()
+                        .get(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+                        .map(|v| v.to_str().unwrap().to_string()),
+                    socket,
+                )),
+                Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                    Err(resp.status().as_u16())
+                }
+                Err(e) => panic!("unexpected upgrade error: {e}"),
+            }
+        }
+
+        let app = ContractInstanceId::new([4u8; 32]);
+        let token = GrantToken::generate();
+        // No node behind the router: the grant store is unavailable.
+        assert_eq!(
+            upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(503),
+            "store unavailable: retry"
+        );
+        let state = gw.app_grants();
+        let caps = DelegateCapabilities::new(Arc::new(MemoryCapabilityStorage::default()));
+        state.set_local_capabilities(caps.clone());
+        assert_eq!(
+            upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(403),
+            "an extension origin without a grant"
+        );
+        assert!(
+            caps.create_grant_bound_to(
+                token.hash(),
+                AppIdentity::WebApp(app),
+                "ext",
+                Some(EXT_CHROME)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            upgrade(port, &local, EXT_FIREFOX, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(403),
+            "a grant for origin A from origin B"
+        );
+        assert_eq!(
+            upgrade(
+                port,
+                &local,
+                EXT_CHROME,
+                token.expose(),
+                &[],
+                &format!("&authToken={}", token.expose())
+            )
+            .await
+            .err(),
+            Some(403),
+            "a query-string token"
+        );
+        assert_eq!(
+            upgrade(
+                port,
+                &local,
+                EXT_CHROME,
+                token.expose(),
+                &[("x-forwarded-for", "1.2.3.4")],
+                ""
+            )
+            .await
+            .err(),
+            Some(403),
+            "through a proxy"
+        );
+        assert_eq!(
+            upgrade(
+                port,
+                "localhost.evil.example:7509",
+                EXT_CHROME,
+                token.expose(),
+                &[],
+                ""
+            )
+            .await
+            .err(),
+            Some(403),
+            "a non-loopback Host"
+        );
+
+        assert_eq!(
+            upgrade(
+                port,
+                &local,
+                EXT_CHROME,
+                token.expose(),
+                &[("authorization", &format!("Bearer {}", token.expose()))],
+                ""
+            )
+            .await
+            .err(),
+            Some(403),
+            "an Authorization header on an extension upgrade"
+        );
+        // A native client's grant is not an extension's.
+        let native = GrantToken::generate();
+        assert!(
+            caps.create_grant_bound_to(native.hash(), AppIdentity::WebApp(app), "native", None)
+                .unwrap()
+        );
+        assert_eq!(
+            upgrade(port, &local, EXT_CHROME, native.expose(), &[], "")
+                .await
+                .err(),
+            Some(403),
+            "a native grant presented by an extension"
+        );
+        // And an extension's grant is not a native client's: presented in the
+        // Authorization header with no Origin, it names no grant (4401).
+        {
+            let url = format!("ws://127.0.0.1:{port}/v1/contract/command?encodingProtocol=native");
+            let mut request = url.as_str().into_client_request().unwrap();
+            request.headers_mut().insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {}", token.expose()).parse().unwrap(),
+            );
+            let (mut native_socket, _) = tokio_tungstenite::connect_async(request)
+                .await
+                .expect("a native upgrade is accepted, then closed");
+            let code = tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(frame) = native_socket.next().await {
+                    if let Ok(tokio_tungstenite::tungstenite::Message::Close(cf)) = frame {
+                        return cf.map(|cf| u16::from(cf.code));
+                    }
+                }
+                None
+            })
+            .await
+            .expect("timed out waiting for the close");
+            assert_eq!(code, Some(AUTH_TOKEN_INVALID_CLOSE_CODE));
+        }
+
+        let (protocol, mut socket) = upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+            .await
+            .expect("the approved extension connects");
+        assert_eq!(
+            protocol,
+            Some(format!("{GRANT_SUBPROTOCOL_PREFIX}{}", token.expose())),
+            "the node echoes the grant subprotocol"
+        );
+        let probe = bincode::serialize(&ClientRequest::ContractOp(ContractRequest::Get {
+            key: ContractInstanceId::new([7u8; 32]),
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        }))
+        .unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                probe.into(),
+            ))
+            .await
+            .expect("send on the extension connection");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), opened.recv())
+                .await
+                .expect("timed out waiting for the request to reach the node"),
+            Some(Some(app)),
+            "a request on the extension connection carries the granted app"
+        );
+        assert!(state.revoke(caps.clone(), token.hash()).await.unwrap());
+        let close = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(frame) = socket.next().await {
+                if let Ok(tokio_tungstenite::tungstenite::Message::Close(cf)) = frame {
+                    return cf.map(|cf| (u16::from(cf.code), cf.reason.to_string()));
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for the close");
+        assert_eq!(
+            close,
+            Some((
+                AUTH_TOKEN_INVALID_CLOSE_CODE,
+                "app grant revoked".to_string()
+            )),
+            "revocation closes it"
+        );
+        assert_eq!(
+            upgrade(port, &local, EXT_CHROME, token.expose(), &[], "")
+                .await
+                .err(),
+            Some(403),
+            "a revoked grant"
         );
     }
 
@@ -7528,11 +8289,42 @@ mod tests {
     /// A real axum WebSocket served with the shipped `configure_upgrade`, in
     /// front of a fake node that assigns an id, hands the connection's callback
     /// sender to the test, and forwards every client request to the test.
-    struct WsHarness {
-        client: TestWsClient,
+    ///
+    /// `S` is the client's transport: a loopback TCP socket, or with
+    /// [`start_in_memory_ws_harness`] a pipe inside this process.
+    struct WsHarness<S = tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+        client: tokio_tungstenite::WebSocketStream<S>,
         client_id: ClientId,
         callbacks: mpsc::Sender<HostCallbackResult>,
         forwarded: mpsc::UnboundedReceiver<ClientRequest<'static>>,
+        /// The connection's own queue to the fake node. Reserving all of it
+        /// blocks the connection task on its next message to the node.
+        requests: mpsc::Sender<ClientConnection>,
+    }
+
+    /// The server half of a [`WsHarness`], before a client connects.
+    struct WsHarnessServer {
+        app: Router,
+        opened: tokio::sync::oneshot::Receiver<(ClientId, mpsc::Sender<HostCallbackResult>)>,
+        forwarded: mpsc::UnboundedReceiver<ClientRequest<'static>>,
+        requests: mpsc::Sender<ClientConnection>,
+    }
+
+    impl WsHarnessServer {
+        /// The harness for `client`, once the fake node has seen it connect.
+        async fn connected<S>(self, client: tokio_tungstenite::WebSocketStream<S>) -> WsHarness<S> {
+            let (client_id, callbacks) = tokio::time::timeout(WS_STEP, self.opened)
+                .await
+                .expect("timed out waiting for the connection")
+                .expect("backend hands over the callbacks");
+            WsHarness {
+                client,
+                client_id,
+                callbacks,
+                forwarded: self.forwarded,
+                requests: self.requests,
+            }
+        }
     }
 
     async fn start_ws_harness() -> WsHarness {
@@ -7543,11 +8335,72 @@ mod tests {
         encoding: EncodingProtocol,
         token_check: TokenCheck,
     ) -> WsHarness {
-        use axum::{Extension, Router, routing::get};
+        let server = ws_harness_server(encoding, token_check, None);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = server.app.clone();
+        tokio::spawn(async move {
+            // Serving ends with the test; its result is teardown noise.
+            drop(axum::serve(listener, app).await);
+        });
+        let (client, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .expect("ws connect");
+        server.connected(client).await
+    }
+
+    /// Accepts the one connection it holds and never another.
+    struct OneConnection(Option<tokio::io::DuplexStream>);
+
+    impl axum::serve::Listener for OneConnection {
+        type Io = tokio::io::DuplexStream;
+        type Addr = ();
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            match self.0.take() {
+                Some(io) => (io, ()),
+                None => std::future::pending().await,
+            }
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            Ok(())
+        }
+    }
+
+    /// [`start_ws_harness`] with client and server joined by an in-memory pipe
+    /// rather than a socket, for tests on tokio's paused clock. That clock jumps
+    /// ahead whenever every task is idle, and a frame crossing a socket leaves
+    /// every task idle, so timers could fire while an answer is on its way. A
+    /// frame in the pipe has already woken its reader, so the clock waits.
+    async fn start_in_memory_ws_harness(
+        live_grant: Option<LiveGrantGuard>,
+    ) -> WsHarness<tokio::io::DuplexStream> {
+        let server = ws_harness_server(EncodingProtocol::Native, TokenCheck::Valid, live_grant);
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let app = server.app.clone();
+        tokio::spawn(async move {
+            // Serving ends with the test; its result is teardown noise.
+            drop(axum::serve(OneConnection(Some(server_io)), app).await);
+        });
+        let (client, _resp) = tokio_tungstenite::client_async("ws://localhost/ws", client_io)
+            .await
+            .expect("ws connect");
+        server.connected(client).await
+    }
+
+    /// `live_grant` goes to the first connection.
+    fn ws_harness_server(
+        encoding: EncodingProtocol,
+        token_check: TokenCheck,
+        live_grant: Option<LiveGrantGuard>,
+    ) -> WsHarnessServer {
         use tokio::sync::oneshot;
 
         let (req_tx, mut req_rx) = mpsc::channel::<ClientConnection>(4);
-        let (callbacks_tx, callbacks_rx) =
+        let (callbacks_tx, opened) =
             oneshot::channel::<(ClientId, mpsc::Sender<HostCallbackResult>)>();
         let (forwarded_tx, forwarded) = mpsc::unbounded_channel::<ClientRequest<'static>>();
         tokio::spawn(async move {
@@ -7572,12 +8425,15 @@ mod tests {
             }
         });
 
+        let live_grant = Arc::new(std::sync::Mutex::new(live_grant));
+        let requests = req_tx.clone();
         let app = Router::new()
             .route(
                 "/ws",
                 get(
                     move |ws: WebSocketUpgrade, Extension(rs): Extension<WebSocketRequest>| async move {
                         configure_upgrade(ws).on_upgrade(move |socket| async move {
+                            let live_grant = live_grant.lock().unwrap().take();
                             drop(
                                 websocket_interface(
                                     rs,
@@ -7587,7 +8443,7 @@ mod tests {
                                     None,
                                     None,
                                     token_check,
-                                    None,
+                                    live_grant,
                                     encoding,
                                     ApiVersion::V1,
                                     socket,
@@ -7599,31 +8455,15 @@ mod tests {
                 ),
             )
             .layer(Extension(WebSocketRequest(req_tx)));
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            // Serving ends with the test; its result is teardown noise.
-            drop(axum::serve(listener, app).await);
-        });
-
-        let (client, _resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
-            .await
-            .expect("ws connect");
-        let (client_id, callbacks) = tokio::time::timeout(WS_STEP, callbacks_rx)
-            .await
-            .expect("timed out waiting for the connection")
-            .expect("backend hands over the callbacks");
-        WsHarness {
-            client,
-            client_id,
-            callbacks,
+        WsHarnessServer {
+            app,
+            opened,
             forwarded,
+            requests,
         }
     }
 
-    impl WsHarness {
+    impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> WsHarness<S> {
         /// Hand the connection a new subscription receiver, as the node does.
         fn subscribe(&self, label: &str) -> mpsc::Sender<HostResult> {
             let (tx, rx) = mpsc::channel(4);
@@ -7666,6 +8506,24 @@ mod tests {
             })
             .await
             .expect("timed out waiting for a notification")
+        }
+
+        /// Read, and so answer, the pings that arrive within `window`, and
+        /// return how many there were. Any other frame is a failure.
+        async fn pings_within(&mut self, window: Duration) -> usize {
+            let window = tokio::time::sleep(window);
+            tokio::pin!(window);
+            let mut pings = 0;
+            loop {
+                tokio::select! {
+                    () = &mut window => return pings,
+                    frame = self.client.next() => {
+                        let frame = frame.expect("connection open").expect("ws frame");
+                        assert!(frame.is_ping(), "unexpected frame: {frame:?}");
+                        pings += 1;
+                    }
+                }
+            }
         }
 
         /// Send an `Authenticate` carrying `token_len` bytes as ONE frame and
@@ -7798,6 +8656,181 @@ mod tests {
         assert!(
             disconnect_seen,
             "the node must be told the client disconnected"
+        );
+    }
+
+    /// Regression for #5922: a client whose TCP connection stays up but which
+    /// stops reading, and so never answers a ping, is disconnected once
+    /// `WEBSOCKET_CLIENT_IDLE_DEADLINE` has passed: its listeners are dropped,
+    /// the node is told, and the socket is closed.
+    #[tokio::test]
+    async fn client_that_never_answers_pings_is_disconnected() {
+        let mut h = start_ws_harness().await;
+        let sub = h.subscribe("contract-unresponsive");
+        // Prove the listener is live in the connection's map first.
+        sub.send(tagged_notification("before-silence"))
+            .await
+            .unwrap();
+        assert!(h.next_notification().await.contains("before-silence"));
+
+        // From here on nobody polls `h.client`, so it reads nothing and answers
+        // no ping. Paused only now, because auto-advance could otherwise fire
+        // the setup's timeouts while its loopback IO is in flight.
+        tokio::time::pause();
+        let silent_since = tokio::time::Instant::now();
+        tokio::time::timeout(
+            WEBSOCKET_CLIENT_IDLE_DEADLINE + 3 * WEBSOCKET_PING_INTERVAL,
+            sub.closed(),
+        )
+        .await
+        .expect("a client that answers no pings must be disconnected");
+        assert!(
+            silent_since.elapsed() >= WEBSOCKET_CLIENT_IDLE_DEADLINE,
+            "disconnected too early, after {:?}",
+            silent_since.elapsed()
+        );
+        tokio::time::resume();
+
+        let request = tokio::time::timeout(WS_STEP, h.forwarded.recv())
+            .await
+            .expect("timed out waiting for the Disconnect");
+        assert!(
+            matches!(request, Some(ClientRequest::Disconnect { .. })),
+            "the node must be told the client is gone, got {request:?}"
+        );
+        // The client finds the pings it ignored, then the end of the
+        // connection. Answering one of those pings can turn that end into a
+        // reset, so any kind of end will do.
+        tokio::time::timeout(WS_STEP, async {
+            while let Some(Ok(frame)) = h.client.next().await {
+                if frame.is_close() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the socket must be closed");
+    }
+
+    /// Time the connection loop spends busy, reading nothing, does not count
+    /// against the client: one that answered while the loop was busy, or that
+    /// was never pinged, is not taken for a dead one.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_connection_loop_does_not_make_a_live_client_look_idle() {
+        let (tx, rx) = mpsc::channel::<&str>(1);
+        let mut stream = tokio_stream::wrappers::ReceiverStream::new(rx).peekable();
+        let pinged = Some(tokio::time::Instant::now());
+
+        tokio::time::advance(WEBSOCKET_CLIENT_IDLE_DEADLINE - Duration::from_secs(1)).await;
+        assert!(!client_ignored_pings(&mut stream, pinged), "too early");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(client_ignored_pings(&mut stream, pinged));
+        assert!(!client_ignored_pings(&mut stream, None), "never pinged");
+
+        tx.try_send("pong").unwrap();
+        assert!(!client_ignored_pings(&mut stream, pinged), "pong unread");
+        assert_eq!(stream.next().await, Some("pong"), "the peek ate a frame");
+    }
+
+    /// The control for `client_that_never_answers_pings_is_disconnected`: a
+    /// client that sends no requests but keeps reading, so its pings are
+    /// answered, stays connected well past the deadline.
+    ///
+    /// FALSIFY by no longer clearing `unanswered_ping` when a frame arrives:
+    /// the client is disconnected at the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn quiet_client_that_answers_pings_stays_connected() {
+        let mut h = start_in_memory_ws_harness(None).await;
+        let sub = h.subscribe("contract-quiet");
+        sub.send(tagged_notification("before-quiet")).await.unwrap();
+        assert!(h.next_notification().await.contains("before-quiet"));
+
+        let pings = h.pings_within(3 * WEBSOCKET_CLIENT_IDLE_DEADLINE).await;
+
+        assert!(pings > 20, "the client must have been pinged, got {pings}");
+        assert!(
+            h.forwarded.try_recv().is_err(),
+            "a client that answers pings must not be disconnected"
+        );
+        sub.send(tagged_notification("after-quiet")).await.unwrap();
+        assert!(h.next_notification().await.contains("after-quiet"));
+    }
+
+    /// Pings that came due while the connection loop was busy are not made up
+    /// for in a burst: the client gets one, and the next an interval later.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_connection_loop_sends_no_burst_of_late_pings() {
+        let mut h = start_in_memory_ws_harness(None).await;
+        // The node takes no more requests, so forwarding one holds the loop up.
+        let requests = h.requests.clone();
+        let node_busy = requests.reserve_many(requests.max_capacity()).await;
+        let request = bincode::serialize(&ClientRequest::Authenticate {
+            token: "any".to_string(),
+        })
+        .unwrap();
+        h.client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                request.into(),
+            ))
+            .await
+            .expect("send a request");
+        tokio::time::sleep(5 * WEBSOCKET_PING_INTERVAL + Duration::from_secs(1)).await;
+        drop(node_busy);
+
+        assert_eq!(
+            h.pings_within(WEBSOCKET_PING_INTERVAL / 2).await,
+            1,
+            "the pings missed while busy must collapse into one"
+        );
+        assert!(
+            matches!(
+                h.forwarded.try_recv(),
+                Ok(ClientRequest::Authenticate { .. })
+            ),
+            "the loop must have been held up by the request"
+        );
+        assert_eq!(h.pings_within(WEBSOCKET_PING_INTERVAL).await, 1);
+    }
+
+    /// A grant revoked while an idle connection is being closed is still given
+    /// as the reason, so the client discards the token instead of reconnecting
+    /// with it.
+    #[tokio::test(start_paused = true)]
+    async fn idle_close_reports_a_grant_revoked_meanwhile() {
+        use crate::contract::delegate_capabilities::GrantTokenHash;
+
+        let grant = AppGrantState::new(Default::default())
+            .register_live(GrantTokenHash::of("revoked-while-idle"));
+        let revoked = grant.revoked();
+        let mut h = start_in_memory_ws_harness(Some(grant)).await;
+        // The node takes no more messages, so once the deadline passes the
+        // connection task waits to report the Disconnect. Nobody polls
+        // `h.client`, so it answers no ping.
+        let requests = h.requests.clone();
+        let node_busy = requests.reserve_many(requests.max_capacity()).await;
+        tokio::time::sleep(WEBSOCKET_CLIENT_IDLE_DEADLINE + 2 * WEBSOCKET_PING_INTERVAL).await;
+        revoked.cancel();
+        drop(node_busy);
+
+        let close = tokio::time::timeout(WS_STEP, async {
+            loop {
+                let frame = h.client.next().await.expect("a close frame");
+                if let tokio_tungstenite::tungstenite::Message::Close(close) =
+                    frame.expect("ws frame")
+                {
+                    return close.map(|c| (u16::from(c.code), c.reason.to_string()));
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the close frame");
+        assert_eq!(
+            close,
+            Some((
+                AUTH_TOKEN_INVALID_CLOSE_CODE,
+                "app grant revoked".to_string()
+            ))
         );
     }
 

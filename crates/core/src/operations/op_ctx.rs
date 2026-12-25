@@ -514,6 +514,19 @@ pub(crate) trait RetryDriver {
         OPERATION_TTL
     }
 
+    /// Resolves when the operation should end now rather than wait for the
+    /// attempt in flight: the loop then calls [`Self::on_given_up`] and
+    /// exhausts, blaming no hop. Asked anew for each non-streaming attempt;
+    /// the future is dropped when the attempt ends, so what must outlive the
+    /// attempt belongs in the driver. Default: never (a client GET on a node
+    /// with no connection overrides it, #4166).
+    fn give_up(&mut self) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+
+    /// Called when [`Self::give_up`] ended the operation. Default: ignore.
+    fn on_given_up(&mut self) {}
+
     /// Whether a timed-out attempt is blamed on its hop. `false` for an
     /// attempt whose timeout this driver cut short for its own reasons, so a
     /// hop is not recorded as failing for a deadline it was never given
@@ -574,14 +587,15 @@ pub(crate) trait RetryDriver {
     /// that peer as a later attempt's FIRST hop (see
     /// [`Self::first_hop_exclusions`]), and nowhere else: a relay also answers
     /// `NotFound` when its own downstream send failed or its connection
-    /// dropped, so the peer may still be the only route to a host. Timeouts
-    /// and disconnects are not reported here. Default: ignore.
+    /// dropped, so the peer may still be the only route to a host. The loop's
+    /// own timeouts and disconnects are not reported here. Default: ignore.
     fn on_not_found_hop(&mut self, _hop: Option<&crate::ring::PeerKeyLocation>) {}
 
     /// How the router labels the attempt that just ended in
     /// [`AttemptOutcome::Retry`]. Defaults to `NotFound`; a driver whose
     /// `classify` saw a reply for a different contract than the one requested
-    /// returns `WrongReply`, a definite failure for the peer that sent it.
+    /// returns `WrongReply`, a definite failure for the peer that sent it, and
+    /// PUT returns `Timeout` for a hop its loopback relay reports as silent.
     /// Called once per `Retry`, after [`Self::on_not_found_hop`].
     fn retry_failure_label(&mut self) -> crate::operations::route_attempt::AttemptFailure {
         crate::operations::route_attempt::AttemptFailure::NotFound
@@ -899,12 +913,25 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
         // the `Err` arm models "attempt timed out" (fixed deadline OR streaming
         // stall/ceiling) so the downstream match arms below are shared by both
         // paths, while still naming WHICH condition fired for the log.
+        let mut given_up = false;
         let round_trip = match driver.stream_progress() {
             // Non-streaming path (GET / SUBSCRIBE / non-streaming PUT):
-            // UNCHANGED fixed-deadline `tokio::time::timeout`.
-            None => tokio::time::timeout(attempt_timeout, ctx.send_and_await(request))
-                .await
-                .map_err(|_| TimeoutCause::Deadline),
+            // fixed-deadline `tokio::time::timeout`, cut short only by a
+            // driver that overrides `give_up`.
+            None => tokio::select! {
+                // The reply first: one that is already in must win.
+                biased;
+                round_trip =
+                    tokio::time::timeout(attempt_timeout, ctx.send_and_await(request)) =>
+                {
+                    round_trip.map_err(|_| TimeoutCause::Deadline)
+                }
+                () = driver.give_up() => {
+                    given_up = true;
+                    // Never read: `given_up` returns before the match below.
+                    Err(TimeoutCause::Deadline)
+                }
+            },
             // Streaming PUT path (#4001): replace the fixed deadline with a
             // stream-inactivity timeout driven by real per-fragment progress,
             // bounded by the STREAMING_ATTEMPT_TIMEOUT_CAP hard ceiling.
@@ -938,7 +965,8 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
         // does not count it as an attempt on it (#5660).
         let infra_retry = matches!(round_trip, Ok(Err(OpError::NotificationError)))
             && infra_retries < MAX_INFRA_RETRIES;
-        if !infra_retry {
+        // Nor does an attempt the driver itself gave up on.
+        if !infra_retry && !given_up {
             driver.on_attempt_hop(attempt_hop.as_ref());
         }
 
@@ -946,6 +974,15 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
         // of outcome. Without this, slots are only reclaimed by the
         // 60s periodic sweep.
         op_manager.release_pending_op_slot(attempt_tx).await;
+
+        if given_up {
+            driver.on_given_up();
+            let peer_attempts = attempt_count.saturating_sub(infra_retries);
+            return RetryLoopOutcome::Exhausted(format!(
+                "{op_label} given up during peer attempt {peer_attempts} \
+                 ({infra_retries} infra-retries on same peer)"
+            ));
+        }
 
         let reply = match round_trip {
             Ok(Ok(reply)) => reply,
@@ -1085,11 +1122,13 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                     outcome = "retry",
                     "{op_label}: peer indicated retry; advancing"
                 );
-                // `Retry` means the peer answered but could not serve the
-                // request: GET's `NotFound`, and PUT's `ReplyClass::Overloaded`
+                // `Retry` means the attempt got an answer that did not serve
+                // the request: GET's `NotFound`, PUT's `ReplyClass::Overloaded`
                 // (a hop that could not take the PUT for overload,
-                // ANT-2026-K0YQ8CG4). Both are recorded as a NotFound-class
-                // attempt failure against that hop.
+                // ANT-2026-K0YQ8CG4) or `WrongKey`, and PUT's `HopTimedOut`,
+                // where the loopback relay answers for a silent hop (#3465).
+                // The driver's `retry_failure_label` says how the hop is
+                // labelled.
                 driver.on_not_found_hop(attempt_hop.as_ref());
                 let retry_label = driver.retry_failure_label();
                 record_attempt_failure(driver, attempt_hop, retry_label);
@@ -3195,7 +3234,7 @@ mod tests {
         assert!(
             none_body
                 .contains("tokio::time::timeout(attempt_timeout, ctx.send_and_await(request))"),
-            "the None arm MUST remain the unchanged fixed-deadline \
+            "the None arm MUST keep the fixed-deadline \
              tokio::time::timeout path; non-streaming ops must not regress"
         );
     }

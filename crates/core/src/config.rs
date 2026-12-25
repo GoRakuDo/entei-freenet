@@ -1065,7 +1065,7 @@ impl ConfigArgs {
             let (config, data, is_temp_dir) = {
                 match ConfigPathsArgs::default_dirs(self.id.as_deref())? {
                     Either::Left(defaults) => (
-                        defaults.config_local_dir().to_path_buf(),
+                        default_config_dir_for(&defaults),
                         defaults.data_local_dir().to_path_buf(),
                         false,
                     ),
@@ -2501,6 +2501,38 @@ fn read_pending_telemetry_preference(config_dir: &Path) -> Option<(bool, bool)> 
     Some((enabled, prompted))
 }
 
+/// Default directory of the node's `config.toml` when no `--config-dir` is
+/// given: `ProjectDirs::config_local_dir`. On Windows that is Local AppData
+/// (`%LOCALAPPDATA%\The Freenet Project Inc\Freenet\config`), not the
+/// Roaming `config_dir`; on Linux and macOS the two are the same directory.
+/// Shared by the node (`ConfigArgs::build`) and `ConfigPathsArgs::build` so
+/// the CLI and the node cannot disagree about where config lives.
+pub fn default_config_dir_for(dirs: &ProjectDirs) -> PathBuf {
+    dirs.config_local_dir().to_path_buf()
+}
+
+/// The Roaming config directory that CLI commands (`service disable`,
+/// `set-telemetry-preference`, ...) wrote to on Windows before they were
+/// aligned with the node, if `config_dir` is the default config directory and
+/// the Roaming one differs from it. Only for clearing a stale disable marker an
+/// older CLI left there; the node never reads it. (A telemetry answer saved
+/// there is deliberately NOT honoured: it never took effect, so the installer
+/// asks again and the new answer lands where the node reads it.)
+pub fn legacy_cli_config_dir(config_dir: &Path) -> Option<PathBuf> {
+    let dirs = ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION)?;
+    legacy_cli_config_dir_from(config_dir, dirs.config_local_dir(), dirs.config_dir())
+}
+
+/// [`legacy_cli_config_dir`] with the two default directories passed in.
+pub fn legacy_cli_config_dir_from(
+    config_dir: &Path,
+    default_local: &Path,
+    legacy_roaming: &Path,
+) -> Option<PathBuf> {
+    (config_dir == default_local && legacy_roaming != default_local)
+        .then(|| legacy_roaming.to_path_buf())
+}
+
 /// Return whether the user has already answered or dismissed the telemetry
 /// prompt (`telemetry-prompted = true` in `config.toml` or
 /// `telemetry-preference.toml`). Used by `install.sh` and `install.ps1` so
@@ -2883,9 +2915,12 @@ fn first_warning(warned: &AtomicBool) -> bool {
     !warned.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Default graceful-shutdown drain window.
+/// Default graceful-shutdown drain window, in seconds. Public so the service
+/// wrappers' orphan-reap grace can be tested against it (#5577).
+pub const DEFAULT_SHUTDOWN_DRAIN_SECS: u64 = 30;
+
 fn default_shutdown_drain_secs() -> u64 {
-    30
+    DEFAULT_SHUTDOWN_DRAIN_SECS
 }
 
 /// Per-node resident memory profile.
@@ -4270,7 +4305,33 @@ impl Config {
     }
 }
 
-#[derive(clap::Parser, Default, Clone, Serialize, Deserialize)]
+/// `-h` text for `--max-number-of-connections`.
+fn max_connections_help_summary() -> String {
+    format!(
+        "Maximum allowed connections for the ring topology. \
+         Default: {DEFAULT_MAX_CONNECTIONS} for regular peers, \
+         {DEFAULT_GATEWAY_MAX_CONNECTIONS} for gateways"
+    )
+}
+
+/// `--help` text for `--max-number-of-connections`.
+fn max_connections_long_help() -> String {
+    format!(
+        "{summary}.\n\n\
+         While this node carries data on QUIC (`transport-quic` prefer with a \
+         data share above 0), it is lowered to what QUIC's per-connection memory \
+         fits in an eighth of the node's effective QUIC memory limit (about 48 at \
+         1 GiB, 80 at 2 GiB, 161 at 4 GiB; desktop peers cap effective QUIC \
+         memory at 2 GiB so {DEFAULT_MAX_CONNECTIONS} is kept on >=2 GiB machines \
+         while explicit values above 80 are capped at 80; gateways and hosted-mode \
+         servers scale with full RAM, so {DEFAULT_GATEWAY_MAX_CONNECTIONS} fits \
+         from about 5 GiB up), with a line in the log, but never below \
+         min-number-of-connections. The configured value is kept.",
+        summary = max_connections_help_summary()
+    )
+}
+
+#[derive(clap::Parser, Debug, Default, Clone, Serialize, Deserialize)]
 pub struct NetworkArgs {
     /// Address to bind to for the network event listener, default is :: (dual-stack)
     #[arg(
@@ -4422,26 +4483,34 @@ pub struct NetworkArgs {
     #[serde(rename = "transient-ttl-secs", skip_serializing_if = "Option::is_none")]
     pub transient_ttl_secs: Option<u64>,
 
-    /// Minimum desired connections for the ring topology. Defaults to 10.
-    #[arg(long = "min-number-of-connections", env = "MIN_NUMBER_OF_CONNECTIONS")]
+    /// Minimum desired connections for the ring topology. Defaults to
+    /// [`DEFAULT_MIN_CONNECTIONS`].
+    // The help text is built from the constant so it cannot drift from it (#6133).
+    #[arg(
+        long = "min-number-of-connections",
+        env = "MIN_NUMBER_OF_CONNECTIONS",
+        help = format!(
+            "Minimum desired connections for the ring topology. \
+             Defaults to {DEFAULT_MIN_CONNECTIONS}"
+        )
+    )]
     #[serde(
         rename = "min-number-of-connections",
         skip_serializing_if = "Option::is_none"
     )]
     pub min_connections: Option<usize>,
 
-    /// Maximum allowed connections for the ring topology.
-    /// Default: 64 for regular peers, 200 for gateways.
-    ///
-    /// While this node carries data on QUIC (`transport-quic` prefer with a
-    /// data share above 0), it is lowered to what QUIC's per-connection memory
-    /// fits in an eighth of the node's effective QUIC memory limit (about 48 at
-    /// 1 GiB, 80 at 2 GiB, 161 at 4 GiB; desktop peers cap effective QUIC
-    /// memory at 2 GiB so 64 is kept on >=2 GiB machines while explicit values
-    /// above 80 are capped at 80; gateways and hosted-mode servers scale with
-    /// full RAM, keeping 200 from about 5 GiB up), with a line in the log, but
-    /// never below min-number-of-connections. The configured value is kept.
-    #[arg(long = "max-number-of-connections", env = "MAX_NUMBER_OF_CONNECTIONS")]
+    /// Maximum allowed connections for the ring topology. Defaults to
+    /// [`DEFAULT_MAX_CONNECTIONS`] for regular peers and
+    /// [`DEFAULT_GATEWAY_MAX_CONNECTIONS`] for gateways, and may be lowered
+    /// while QUIC carries data.
+    // The help text is built from the constants so it cannot drift from them.
+    #[arg(
+        long = "max-number-of-connections",
+        env = "MAX_NUMBER_OF_CONNECTIONS",
+        help = max_connections_help_summary(),
+        long_help = max_connections_long_help()
+    )]
     #[serde(
         rename = "max-number-of-connections",
         skip_serializing_if = "Option::is_none"
@@ -6676,8 +6745,10 @@ const fn default_listening_address() -> IpAddr {
     IpAddr::V6(Ipv6Addr::UNSPECIFIED)
 }
 
+/// Default client-API address. `freenet open` probes this when the config sets
+/// none, so the two must not drift.
 #[inline]
-const fn default_local_address() -> IpAddr {
+pub const fn default_local_address() -> IpAddr {
     IpAddr::V6(Ipv6Addr::LOCALHOST)
 }
 
@@ -7324,6 +7395,21 @@ impl ConfigPathsArgs {
     }
 
     pub fn build(self, id: Option<&str>) -> std::io::Result<ConfigPaths> {
+        self.build_with_default_dirs(id, || Self::default_dirs(id))
+    }
+
+    /// [`Self::build`] with the platform default directories injected, so the
+    /// defaults chosen for unset paths are testable without a release build
+    /// (test and debug builds resolve `default_dirs` to a temp dir). The
+    /// closure is called lazily, at most once per unset path, as `build`
+    /// always did.
+    #[doc(hidden)]
+    pub fn build_with_default_dirs(
+        self,
+        // Only the Windows Roaming->Local data migration reads `id`.
+        #[allow(unused_variables)] id: Option<&str>,
+        default_dirs: impl Fn() -> std::io::Result<Either<ProjectDirs, PathBuf>>,
+    ) -> std::io::Result<ConfigPaths> {
         // Used by the Windows migration block below; suppress warning on other platforms.
         #[allow(unused_variables)]
         let has_custom_data_dir = self.data_dir.is_some();
@@ -7331,7 +7417,7 @@ impl ConfigPathsArgs {
             .data_dir
             .map(Ok::<_, std::io::Error>)
             .unwrap_or_else(|| {
-                let default_dirs = Self::default_dirs(id)?;
+                let default_dirs = default_dirs()?;
                 let Either::Left(defaults) = default_dirs else {
                     unreachable!("default_dirs should return Left if data_dir is None and id is not set for temp dir")
                 };
@@ -7422,11 +7508,18 @@ impl ConfigPathsArgs {
             .config_dir
             .map(Ok::<_, std::io::Error>)
             .unwrap_or_else(|| {
-                let default_dirs = Self::default_dirs(id)?;
+                let default_dirs = default_dirs()?;
                 let Either::Left(defaults) = default_dirs else {
                     unreachable!("default_dirs should return Left if config_dir is None and id is not set for temp dir")
                 };
-                Ok(defaults.config_dir().to_path_buf())
+                // The directory the node itself reads and writes config.toml
+                // in (`ConfigArgs::build`). This path is taken by CLI commands
+                // with no `--config-dir`: `service status/disable/enable`,
+                // `service report` and `set-telemetry-preference`. They used
+                // `config_dir()`, which on Windows is Roaming AppData, so a
+                // disable marker or telemetry choice landed where the node
+                // never looks. Identical on Linux and macOS.
+                Ok(default_config_dir_for(&defaults))
             })?;
 
         let log_dir = self.log_dir.or_else(get_log_dir);
@@ -15721,6 +15814,43 @@ shutdown-drain-secs = 42
                 !out.contains(seeded_value),
                 "`{seeded_value}` survived:\n{out}"
             );
+        }
+    }
+
+    /// The connection-count help must state the defaults the node runs with
+    /// (#6133: `--min-number-of-connections` said 10 while the node used 25).
+    #[test]
+    fn connection_count_help_states_the_default_constants() {
+        use clap::CommandFactory;
+
+        let command = NetworkArgs::command();
+        for (flag, default_sentence) in [
+            (
+                "min-number-of-connections",
+                format!("Defaults to {DEFAULT_MIN_CONNECTIONS}"),
+            ),
+            (
+                "max-number-of-connections",
+                format!(
+                    "Default: {DEFAULT_MAX_CONNECTIONS} for regular peers, \
+                     {DEFAULT_GATEWAY_MAX_CONNECTIONS} for gateways"
+                ),
+            ),
+        ] {
+            let arg = command
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(flag))
+                .expect("flag exists");
+            let short = arg.get_help().expect("-h text").to_string();
+            let long = arg
+                .get_long_help()
+                .map_or_else(|| short.clone(), ToString::to_string);
+            for help in [short, long] {
+                assert!(
+                    help.contains(&default_sentence),
+                    "--{flag} help must say {default_sentence:?}: {help}"
+                );
+            }
         }
     }
 

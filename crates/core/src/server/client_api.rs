@@ -42,7 +42,14 @@ use super::{
 /// and notifications can never show on mobile (where the page-level
 /// `Notification` constructor is unsupported). `worker-src 'self'` is the
 /// minimal directive that permits the same-origin worker.
-const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'";
+///
+/// `frame-src` lists `blob:` because Firefox and WebKit check a
+/// `<a download href="blob:...">` clicked inside the app frame against THIS
+/// directive and drop it silently otherwise (#6629). It also lets the app frame
+/// navigate itself to a `blob:` document, which gains nothing: the iframe's
+/// `sandbox` attribute still applies, so the origin stays opaque. Do not add
+/// `data:` or any remote source.
+const SHELL_PAGE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; frame-src 'self' blob:; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'";
 
 /// [`SHELL_PAGE_CSP`], with the identity-handoff source origin added to
 /// `frame-src` when the shell may load the handoff page. The origin is
@@ -54,8 +61,8 @@ pub(super) fn shell_page_csp(handoff_source: Option<&str>) -> axum::http::Header
         return axum::http::HeaderValue::from_static(SHELL_PAGE_CSP);
     };
     let csp = SHELL_PAGE_CSP.replacen(
-        "frame-src 'self';",
-        &format!("frame-src 'self' {source};"),
+        "frame-src 'self' blob:;",
+        &format!("frame-src 'self' blob: {source};"),
         1,
     );
     axum::http::HeaderValue::from_str(&csp)
@@ -117,8 +124,8 @@ const CONTRACT_DOCUMENT_SANDBOX_CSP: &str = "sandbox";
 
 /// Content-Security-Policy served with the sandboxed iframe that actually
 /// runs a webapp. The iframe has an opaque (null) origin because the
-/// sandbox attribute omits `allow-same-origin`, so CSP `'self'` would not
-/// match the local API server's origin. We therefore interpolate the
+/// sandbox attribute omits `allow-same-origin`, and WebKit does not match CSP
+/// `'self'` against the local API server there. We therefore interpolate the
 /// concrete origin derived from the request Host header.
 ///
 /// Prefixed with `CONTRACT_CONTENT_SANDBOX_CSP` so the opaque origin survives
@@ -148,8 +155,12 @@ fn sandbox_csp_for_origin(origin: &str) -> String {
 ///   by default) while preserving the original in `X-Forwarded-Host`.
 ///
 /// A direct connection carries neither forwarded header and falls back to the
-/// previous behavior: `http://<Host>`. `'self'` only as a last resort when no
-/// host is available at all.
+/// previous behavior: `http://<Host>`. `'self'` is returned when no host is
+/// available or when the host is a bracketed IPv6 literal (e.g. `[::1]:7509`),
+/// which browsers reject in CSP source expressions. `'self'` then lets Chromium
+/// and Firefox load contract subresources. WebKit (Safari) does not match
+/// `'self'` in the opaque-origin iframe, so apps stay broken there on `[::1]`;
+/// the sources WebKit accepts would widen CSP to other hosts.
 ///
 /// Note: the forwarded headers are client-spoofable through a careless proxy,
 /// but the CSP is defence-in-depth, not a trust boundary — a mismatched origin
@@ -173,7 +184,7 @@ fn sandbox_origin_from_headers(headers: &axum::http::HeaderMap) -> String {
         // host; using the whole list would yield an invalid CSP origin like
         // `https://public.example, proxy.internal` and re-break the app.
         .map(|host| host.split(',').next().unwrap_or(host).trim())
-        .filter(|host| !host.is_empty())
+        .filter(|host| !host.is_empty() && !host.starts_with('['))
         .map(|host| format!("{scheme}://{host}"))
         .unwrap_or_else(|| "'self'".to_string())
 }
@@ -187,7 +198,7 @@ pub(crate) mod hosted_migrate;
 mod permission_prompts;
 pub(crate) mod telemetry;
 mod v1;
-pub use v1::FREENET_NODE_HEADER;
+pub use v1::{FREENET_INSTANCE_HEADER, FREENET_NODE_HEADER};
 mod v2;
 
 pub(crate) use permission_prompts::is_origin_trusted;
@@ -2023,6 +2034,20 @@ mod tests {
         );
     }
 
+    /// Regression #6629: Firefox and WebKit check a `<a download href="blob:">`
+    /// clicked in the app frame against the SHELL's `frame-src`, and drop it
+    /// silently unless `blob:` is listed. The widening stops there: no `data:`,
+    /// no wildcard, no remote scheme.
+    #[test]
+    fn shell_page_csp_frame_src_allows_self_and_blob_only() {
+        let frame_src = SHELL_PAGE_CSP
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("frame-src"))
+            .expect("frame-src directive present");
+        assert_eq!(frame_src, "frame-src 'self' blob:");
+    }
+
     /// `GET /freenet-notify-sw.js` must serve the notification service worker as
     /// JavaScript. The worker is the only way to show notifications on mobile
     /// (the page-level `Notification` constructor is unsupported there), and it
@@ -2205,8 +2230,8 @@ mod tests {
     }
 
     /// The sandbox iframe has an opaque (null) origin because the sandbox
-    /// attribute omits `allow-same-origin`, so CSP `'self'` wouldn't match
-    /// the local API server. `sandbox_csp_for_origin` must interpolate the
+    /// attribute omits `allow-same-origin`, so WebKit doesn't match CSP `'self'`
+    /// against the local API server. `sandbox_csp_for_origin` must interpolate the
     /// explicit origin into BOTH `default-src` and `connect-src`, otherwise
     /// the webapp inside the sandbox can't load its own resources or talk
     /// to the local API — the same class of bug as #3842, different page.
@@ -4449,6 +4474,27 @@ mod tests {
         assert_eq!(sandbox_origin_from_headers(&hdrs(&[])), "'self'");
     }
 
+    /// Bracketed IPv6 literal hosts (`[::1]:7509`, `[::1]`) are invalid in CSP3
+    /// host-source expressions across browsers; returning `'self'` avoids
+    /// emitting an ignored source token without widening CSP to `http:`.
+    #[test]
+    fn sandbox_origin_bracketed_ipv6_falls_back_to_self() {
+        for headers in [
+            hdrs(&[("host", "[::1]:7509")]),
+            hdrs(&[("host", "[::1]")]),
+            hdrs(&[
+                ("host", "127.0.0.1:7509"),
+                ("x-forwarded-host", "[::1]:8443"),
+            ]),
+        ] {
+            let origin = sandbox_origin_from_headers(&headers);
+            assert_eq!(origin, "'self'");
+            let csp = sandbox_csp_for_origin(&origin);
+            assert!(csp.contains("'self'"), "{csp}");
+            assert!(!csp.contains("[::1]"), "{csp}");
+        }
+    }
+
     /// Multi-proxy: comma-separated `X-Forwarded-Host`/`-Proto` must use the
     /// first (client-facing) entry, not the whole list (which is an invalid
     /// CSP origin that would re-break the app).
@@ -4721,22 +4767,20 @@ mod tests {
         }
 
         // Routes outside the contract subtree keep their own cache policy. The
-        // node's homepage is HTML, so it is the case that catches the layer
-        // being widened to the whole router; the node's own pages are out of
-        // scope (#4289). The notification worker is deliberately cacheable.
+        // notification worker is deliberately cacheable. The homepage used to be
+        // the case that caught the layer being widened to the whole router. It
+        // now sends `no-store` itself (`dashboard_html_response`), as the node's
+        // other pages do, so widening the layer would no longer change them;
+        // `no_store_html`'s own test pins that it wraps only its routes.
         // (Whether the 404 fallback is wrapped depends on merge order here, so
         // `no_store_html`'s own test pins that.)
         let resp = get("/freenet-notify-sw.js".to_string(), None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(cache_control(&resp).as_deref(), Some("max-age=3600"));
-        for (uri, status) in [("/", StatusCode::OK), ("/v1/version", StatusCode::OK)] {
+        for (uri, expected) in [("/", Some("no-store")), ("/v1/version", None)] {
             let resp = get(uri.to_string(), None).await;
-            assert_eq!(resp.status(), status, "{uri}");
-            assert_ne!(
-                cache_control(&resp).as_deref(),
-                Some("no-store"),
-                "{uri} is outside the contract subtree and must not get its no-store"
-            );
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            assert_eq!(cache_control(&resp).as_deref(), expected, "{uri}");
         }
 
         node.abort();

@@ -1555,10 +1555,9 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
     // Named for what it counts, not for the field it reads.
     // `NetworkStatus::connection_attempts` has exactly one writer in the tree,
     // inside `record_gateway_failure`, so nothing increments it on an
-    // initiated or successful connection. The local dashboard inherits the
-    // same mislabel; an instrument name is an external contract operators
-    // alert on, and "attempts near zero" reads as the opposite of "failures
-    // near zero".
+    // initiated or successful connection. An instrument name is an external
+    // contract operators alert on, and "attempts near zero" reads as the
+    // opposite of "failures near zero".
     let _gateway_failures = meter
         .u64_observable_counter("freenet.connect.gateway_failures")
         .with_description("Gateway connection failures since startup")
@@ -2947,7 +2946,7 @@ mod tests {
         assert_eq!(
             otel_suppression_reason(&enabled_config(), false, true),
             Some(OtelSuppression::TestHarness),
-            "running from a cargo deps/ harness"
+            "running from a cargo build-dir test harness"
         );
     }
 

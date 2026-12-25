@@ -779,6 +779,15 @@ pub(crate) struct RouterSnapshotInfo {
     pub subscribe_unadmitted_overload_total: Option<u64>,
     pub subscribe_unadmitted_cannot_host_total: Option<u64>,
     pub subscribe_unadmitted_evicted_total: Option<u64>,
+    /// Renewal shortfall (#5564): leases that expired while a client or a
+    /// strictly farther downstream subscriber still depended on them, and
+    /// eligible renewals a tick left for the next one. Lapses together with
+    /// deferrals mean the batch is too small: the per-tick cap is too low, or
+    /// a congested event loop cut it. Lapses alone mean renewals fail, find no
+    /// other host, or the node is disconnected. Monotonic per-node counters,
+    /// populated by `Ring` on the snapshot cadence.
+    pub subscription_leases_lapsed_total: Option<u64>,
+    pub subscription_renewals_deferred_total: Option<u64>,
     /// Terminal advertisement-consult counters (hosting redesign piece C,
     /// #4646; exported to central telemetry per #4658), populated by `Ring`
     /// from the per-node `network_status` singleton on the snapshot cadence.
@@ -1656,6 +1665,20 @@ pub(crate) struct RouterSnapshotInfo {
     /// Appended last with `serde(default)`.
     #[serde(default)]
     pub not_found_backoff_inconclusive_total: Option<u64>,
+    /// The contract handler's client response queue and control lane (#3333),
+    /// process totals and process-lifetime maxima populated by `Ring`:
+    /// responses dropped because the client event loop was not taking them,
+    /// the deepest that queue has been, `ClientDisconnect`/`EvictContract`
+    /// events refused by a full control lane, and the deepest that lane has
+    /// been. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub client_responses_dropped_total: Option<u64>,
+    #[serde(default)]
+    pub client_response_queue_peak: Option<u64>,
+    #[serde(default)]
+    pub contract_lane_refused_control_total: Option<u64>,
+    #[serde(default)]
+    pub contract_control_lane_peak: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4323,6 +4346,8 @@ impl Router {
             subscribe_unadmitted_overload_total: None,
             subscribe_unadmitted_cannot_host_total: None,
             subscribe_unadmitted_evicted_total: None,
+            subscription_leases_lapsed_total: None,
+            subscription_renewals_deferred_total: None,
             // Terminal advertisement-consult counters (piece C, #4646),
             // populated by Ring from the network_status singleton on the
             // snapshot cadence (#4658).
@@ -4604,6 +4629,10 @@ impl Router {
             get_lost_route_wait_success_total: None,
             not_found_backoff_suppressed_total: None,
             not_found_backoff_inconclusive_total: None,
+            client_responses_dropped_total: None,
+            client_response_queue_peak: None,
+            contract_lane_refused_control_total: None,
+            contract_control_lane_peak: None,
         }
     }
 

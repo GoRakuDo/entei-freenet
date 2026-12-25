@@ -59,8 +59,8 @@ pub(crate) struct TransientEntry {
     /// which every teardown path calls). Its life
     /// is bounded ONLY by its connection closing, through the zombie sweep or
     /// the transport idle timeout; nothing guarantees that a connection held
-    /// open indefinitely is ever closed, which is the known gap in #5922 (no
-    /// time bound on such a connection yet). Eviction at the budget
+    /// open indefinitely is ever closed, a known gap: peer connections have no
+    /// time bound (#5922 bounded only client WebSockets). Eviction at the budget
     /// (`oldest_held_transient`) limits how many slots such entries can take.
     pub held: bool,
     /// Distinguishes this entry from earlier and later ones at the same
@@ -931,6 +931,14 @@ pub(crate) struct ConnectionManager {
     /// one joiner is evicted.
     #[cfg(test)]
     transient_evictions_by_victim: Arc<DashMap<SocketAddr, u64>>,
+    /// `should_accept` refusals made because open connections, pending
+    /// reservations and the candidate together reach `max_connections` (and
+    /// no lattice exemption admitted it), for tests that must tell a
+    /// saturated ring from one with room (#6744). Other gates that refuse
+    /// near the cap (the first-hop fallback ceiling, promotion at the cap) are
+    /// not counted.
+    #[cfg(test)]
+    refused_at_max_connections: Arc<AtomicU64>,
     /// Transient entries in registration order, as `(addr, generation)`;
     /// entries no longer in the map are skipped and dropped lazily.
     transient_order: Arc<Mutex<std::collections::VecDeque<(SocketAddr, u64)>>>,
@@ -1220,6 +1228,8 @@ impl ConnectionManager {
             transient_evictions: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             transient_evictions_by_victim: Arc::default(),
+            #[cfg(test)]
+            refused_at_max_connections: Arc::new(AtomicU64::new(0)),
             transient_order: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             transient_generation: Arc::new(AtomicU64::new(0)),
             transient_promoted_within_ttl: Arc::new(crate::util::compact_dashmap()),
@@ -1576,6 +1586,11 @@ impl ConnectionManager {
             "should_accept: final decision"
         );
         if !accepted {
+            #[cfg(test)]
+            if total_conn >= self.max_connections {
+                self.refused_at_max_connections
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             self.pending_reservations.write().remove(&addr);
             None
         } else {
@@ -2812,7 +2827,7 @@ impl ConnectionManager {
             MapEntry::Vacant(vacant) => {
                 let reserve_slot = || {
                     self.transient_in_use
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                             (current < self.transient_budget).then_some(current + 1)
                         })
                         .is_ok()
@@ -3052,6 +3067,12 @@ impl ConnectionManager {
     #[cfg(test)]
     pub fn transient_evictions(&self) -> u64 {
         self.transient_evictions.load(Ordering::Relaxed)
+    }
+
+    /// See the `refused_at_max_connections` field.
+    #[cfg(test)]
+    pub fn refused_at_max_connections(&self) -> u64 {
+        self.refused_at_max_connections.load(Ordering::Relaxed)
     }
 
     /// The most transient evictions any one victim address took.

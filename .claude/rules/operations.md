@@ -35,14 +35,16 @@ Driver entry points:
 | Op | Entry points |
 |----|--------------|
 | CONNECT | `connect/op_ctx_task.rs::start_client_connect` (`ClientConnectKind::{Standard, LatticeProbe, Bootstrap}`), `start_client_connect_counted`, `start_relay_connect`; `connect.rs::gateway_version_probe` uses `NodeEvent::ProbeGatewayVersion` (handshake-only transient dial) |
-| GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_delegate_sub_op_get`, `start_targeted_sub_op_get`, `start_pinned_sub_op_get` |
-| PUT | `put/op_ctx_task.rs::start_client_put`, `start_relay_put`, `start_relay_put_streaming` |
+| GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_delegate_sub_op_get`, `start_targeted_sub_op_get`, `start_targeted_sub_op_get_with_outcome`, `start_pinned_sub_op_get` |
+| PUT | `put/op_ctx_task.rs::start_client_put`, `start_relay_put`, `start_relay_put_streaming`; `put/delegate_put.rs::start_delegate_put` (bounded queue in front of the client driver, #6409) |
 | UPDATE | `update/op_ctx_task.rs::start_client_update`, `start_relay_request_update`, `start_relay_broadcast_to`, `start_relay_request_update_streaming`, `start_relay_broadcast_to_streaming` |
 | SUBSCRIBE | `subscribe/op_ctx_task.rs::start_client_subscribe`, `run_executor_subscribe`, `run_renewal_subscribe`, `start_relay_subscribe`; `subscribe.rs::handle_unsubscribe_inbound` for `Unsubscribe` |
 
 The shared retry-loop driver lives in `op_ctx.rs` (`RetryDriver` trait
 + `drive_retry_loop`). UPDATE is fire-and-forget (no retry loop, no
-upstream reply); GET/PUT/SUBSCRIBE share the retry driver. GET's
+upstream reply), except that a client UPDATE on a node missing the
+contract waits up to `ORIGINATOR_AUTO_FETCH_WAIT` for the originator
+auto-fetch and re-applies (#5809); GET/PUT/SUBSCRIBE share the retry driver. GET's
 client and sub-op drivers enter the loop via
 `get/op_ctx_task.rs::drive_get_with_assembly_retry`, which treats a
 post-terminal stream-assembly failure as a retryable attempt failure
@@ -184,6 +186,16 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     rule closing the path to a silent single host: its other retries go to
     peers whose paths to that host are closing too, and each answers
     NotFound once its forward is cut.
+  → A client GET on a node with NO connection answers "not connected"
+    (`ErrorKind::EmptyRing`), never NotFound (#4166). It ends early only when
+    `bootstrap::ConnectionWatch::until_not_connected` resolves: no connection
+    of any kind, and a dial to EVERY configured gateway failed since both the
+    GET's start and the last connection, with no gateway dial running
+    (`OpManager::gateway_dials`, written by the event loop, cleared by any
+    established connection). Keep it failing open: a node that is only slow to
+    connect must go on retrying until one fresh round of dials has failed, so
+    an old failure, or a gateway in backoff, is not evidence. A node with no gateway but itself still answers NotFound,
+    and sub-op GETs are not cut short.
   → Every router label carries its routing-dataset source (#5648): the
     recorder passes its `AttemptOrigin` to the sink, and relay-observed
     events (recorder relay labels, legacy relay `SuccessUntimed`,
@@ -323,7 +335,9 @@ shared `contract_code_cache` lock-free and offloads cold `.wasm` disk reads via
 **Admission lanes in front of the fair queue (ANT-2026-K0YQ8CG4).** Events
 reach `contract_handling` over four channels, chosen by `handler::Lane::of`:
 control (`ClientDisconnect`, `EvictContract`, by event type and whatever
-their priority; unbounded, never refused), client (`ClientLocal`, 2048),
+their priority; 65,536, a memory bound far above any expected backlog, and a
+refused `EvictContract` must go to `Ring::pending_reclamation_add`, #3333),
+client (`ClientLocal`, 2048),
 relay (`NetworkRelay`, 1024) and background (`Background`, 256). Every send
 into them is non-blocking (`try_send`); NEVER add a `.send().await` there
 (pinned by `no_send_into_the_lanes_waits`). A full bounded lane answers the
@@ -388,14 +402,22 @@ cap still allows one, the driver asks that hop once more if it is still
 connected (`reask_live_hop`, once per PUT): a stream failure usually leaves the
 connection up, and on a one-peer node that hop is the only retry. A dispatch
 failure clears the hop, so it is never re-asked.
+A code-hash forward (#5707) waits on a transaction of its own, so once the
+loopback relay's `OPERATION_TTL` wait for it elapses nothing can answer the
+attempt: the relay reports `PUT_HOP_TIMED_OUT_CAUSE` and the driver treats it
+as an ambiguous timeout (#3465). A relay path that stops listening for an
+attempt's reply should likewise end the attempt, not leave it to the stall
+watchdog. Not yet done for a code-hash waiter that closes without a reply (a
+local callback drop): that arm still defers to the originator's own timeout.
 Each undelivered attempt raises the advancement cap by one, up to
 `MAX_PEER_ADVANCEMENTS_NON_STREAMING`, and a streaming PUT's retries share one
 `STREAMING_ATTEMPT_TIMEOUT_CAP` wall-clock budget. A timeout alone stays
 ambiguous and never raises the cap (#5458). A `Stored { hop_count: 0 }` or
 `LocalCompletion` after an undelivered attempt means no peer was left, and
 fails the PUT. When the attempts run out, a non-streaming PUT gets an error; a
-streaming PUT ends as `exhausted_attempt_is_local_success` decides, which is
-never a success when the last attempt was undelivered. A relay further along
+client's streaming PUT ends as `exhausted_attempt_is_local_success` decides,
+which is never a success when the last attempt was undelivered. A delegate's
+(`PutCaller::Delegate`, #6409) ends as a failure, which `delegate_put` retries. A relay further along
 that stored and then hears the cause from its next hop reports success
 upstream (it holds a copy), and an overload reply labels no route failure.
 The chain's end answers the same way (`PUT_RELATED_UNAVAILABLE_CAUSE`, handled

@@ -376,7 +376,8 @@ async fn sweep_disconnected_client(op_manager: &Arc<OpManager>, client_id: Clien
         .ch_outbound
         .send_to_handler_fire_and_forget(ContractHandlerEvent::ClientDisconnect { client_id })
     {
-        tracing::warn!(
+        // A refusal by a full lane is also counted, and logged at powers of two.
+        tracing::debug!(
             %client_id,
             error = %err,
             "Failed to notify contract handler of client disconnect"
@@ -1357,6 +1358,9 @@ async fn process_open_request(
                                 "Routing UPDATE request through deduplication layer"
                             );
 
+                            // Only UPDATE is joined. A joined client can register
+                            // after the result arrived, and the session actor does
+                            // not keep GET results for that (`session_actor`).
                             let request = crate::node::DeduplicatedRequest::Update {
                                 key,
                                 update_data: update_data.clone(),
@@ -1675,13 +1679,15 @@ async fn process_open_request(
                         // demandless every-hop copy (registers `hosting = true`,
                         // joins anti-entropy, #4744 piece B), a locally-subscribed
                         // copy, or one with a downstream subscriber. This is the
-                        // SAME predicate the TERMINUS serve gate uses
+                        // predicate the TERMINUS serve gate uses
                         // (`check_local_with_interest_gate`), replacing the old
                         // `has_local_client_access` gate that forced a demandless
                         // hosted copy to route a whole GET through the network.
+                        // Only here, a contract that a delegate has PUT and that
+                        // is still being published counts as well (#6409).
                         let has_local_interest = full_key
                             .as_ref()
-                            .map(|k| op_manager.interest_manager.has_local_interest(k))
+                            .map(|k| op_manager.has_local_interest_or_pending_put(k))
                             .unwrap_or(false);
 
                         // Return local cache if we have valid state AND any of:
@@ -3518,7 +3524,7 @@ mod delegate_request_outcome_tests {
         // sibling variants here would need editing every time one is added,
         // for no gain -- the test only cares about the one it asked for.
         let OutboundDelegateMsg::ApplicationMessage(msg) = &values[0] else {
-            panic!("expected the ApplicationMessage back, got {:?}", &values[0]);
+            panic!("expected the ApplicationMessage back, got {:?}", values[0]);
         };
         assert_eq!(
             msg.payload, payload,
@@ -3613,6 +3619,8 @@ mod disconnect_and_refusal_tests {
         wait_for_event: ContractHandlerChannel<WaitingResolution>,
         /// One `()` per `RegisterSubscriberListener` the handler has received.
         got_rx: mpsc::UnboundedReceiver<()>,
+        /// The client of each `ClientDisconnect` the handler has received.
+        handler_disconnects: mpsc::UnboundedReceiver<ClientId>,
         /// A gated handler holds its reply until a permit is added.
         go: Arc<tokio::sync::Semaphore>,
         /// The node events the code under test emits (`ChangeInterests`).
@@ -3679,6 +3687,7 @@ mod disconnect_and_refusal_tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
         let (got_tx, got_rx) = mpsc::unbounded_channel();
+        let (disconnect_tx, handler_disconnects) = mpsc::unbounded_channel();
         let go = Arc::new(tokio::sync::Semaphore::new(0));
         let handler_go = go.clone();
         tokio::spawn(async move {
@@ -3686,6 +3695,11 @@ mod disconnect_and_refusal_tests {
             // there was one, as the executor does.
             let mut listeners = std::collections::HashSet::new();
             while let Ok((event_id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::ClientDisconnect { client_id } = ev {
+                    listeners.retain(|(_, client)| *client != client_id);
+                    disconnect_tx.send(client_id).ok();
+                    continue;
+                }
                 if let ContractHandlerEvent::UnregisterSubscriberListener { key, client_id } = ev {
                     let was_subscribed = listeners.remove(&(key, client_id));
                     ch_channel
@@ -3761,6 +3775,7 @@ mod disconnect_and_refusal_tests {
             session_rx,
             wait_for_event,
             got_rx,
+            handler_disconnects,
             go,
             result_rx: result_router_rx,
             notifications: notification_rx,
@@ -4214,6 +4229,43 @@ mod disconnect_and_refusal_tests {
             .expect("disconnect is handled");
         assert!(!h.op_manager.ring.has_client_subscriptions(&contract_key()));
         assert!(!has_local_interest(&h));
+    }
+
+    /// Regression for #6070: a client that reconnects over and over (a page
+    /// being reloaded), each time as a new `ClientId`, leaves no subscription
+    /// or interest in the ring, and the contract handler is told to drop each
+    /// one's notification channel.
+    #[tokio::test(flavor = "current_thread")]
+    async fn repeated_reconnects_leave_no_subscriptions() {
+        let mut h = harness("reconnects-leave-nothing", false, false, false).await;
+        for cycle in 0..16 {
+            h.op_manager.ring.subscribe(contract_key());
+            let client = ClientId::next();
+            let _listener = register(&h, client).await;
+            complete_client_subscribe(&h).await;
+            assert!(
+                h.op_manager.ring.has_client_subscriptions(&contract_key())
+                    && has_local_interest(&h),
+                "cycle {cycle}: the client must be subscribed while connected"
+            );
+
+            process_open_request(disconnect(client), h.op_manager.clone(), None)
+                .await
+                .await
+                .expect("disconnect is handled");
+            assert!(
+                !h.op_manager.ring.has_client_subscriptions(&contract_key()),
+                "cycle {cycle}: stale client subscription"
+            );
+            assert!(!has_local_interest(&h), "cycle {cycle}: stale interest");
+            let told = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                h.handler_disconnects.recv(),
+            )
+            .await
+            .expect("the contract handler was never told of the disconnect");
+            assert_eq!(told, Some(client), "cycle {cycle}");
+        }
     }
 
     /// An `Unsubscribe` issued while the same client's registration is still
@@ -5946,5 +5998,59 @@ mod pre_join_and_logging_tests {
             hit_entry.local_client_access,
             "locally served client GET hit must mark local_client_access"
         );
+    }
+
+    /// #6409. A contract that a delegate here has PUT is read locally while it is
+    /// still being published. This node does not host it yet and no other node
+    /// has it, so a GET sent to the network would find nothing.
+    ///
+    /// FALSIFY: gate the client GET on `interest_manager.has_local_interest`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_delegates_contract_is_served_locally_while_it_is_being_published() {
+        let key = test_contract().key();
+        let (op_manager, _guards) =
+            build_test_node("get-pending-delegate-put", true, true, Ok(Vec::new())).await;
+        let _ = op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.4),
+            "127.0.0.1:41998".parse().unwrap(),
+            crate::transport::TransportPublicKey::from_bytes([0x56; 32]),
+            false,
+        );
+        let get = || {
+            OpenRequest::new(
+                ClientId::next(),
+                Box::new(ClientRequest::ContractOp(ContractRequest::Get {
+                    key: *key.id(),
+                    return_contract_code: false,
+                    subscribe: false,
+                    blocking_subscribe: false,
+                })),
+            )
+        };
+
+        let pending = op_manager
+            .delegate_puts
+            .hold_for_test(*key.id(), &test_delegate_key());
+        let served = process_open_request(get(), op_manager.clone(), None)
+            .await
+            .await;
+        assert!(matches!(served, Ok(Some(_))), "{served:?}");
+
+        drop(pending);
+        let routed = process_open_request(get(), op_manager.clone(), None)
+            .await
+            .await;
+        assert!(!matches!(routed, Ok(Some(_))), "{routed:?}");
+
+        let _pending = op_manager
+            .delegate_puts
+            .hold_for_test(*key.id(), &test_delegate_key());
+        op_manager.ring.contract_ban_list.ban(
+            *key.id(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3600),
+            crate::ring::contract_ban_list::BanReason::AutoMad,
+        );
+        let banned = process_open_request(get(), op_manager, None).await.await;
+        assert!(!matches!(banned, Ok(Some(_))), "{banned:?}");
     }
 }

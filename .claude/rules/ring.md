@@ -621,6 +621,14 @@ shared handle_peer_interests_hashes helper):
     subscribe_unadmitted_{lane_overload,cannot_host,evicted}_total count
     requests that ended unregistered. The gauge should read 0; a persistent
     non-zero value means a registration path bypassed admission.
+  → subscription_leases_lapsed_total and subscription_renewals_deferred_total
+    (router snapshot and OTLP, #5564) count leases that expired while a client
+    or a strictly farther downstream still needed them, and eligible renewals a
+    tick left for the next one. Rising together, the batch is too small: either
+    the per-tick cap (Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL) is too low, or
+    the event loop is congested and cut it (WARN "Notification channel"), in
+    which case do NOT raise the cap. Lapses alone: renewals fail, find no other
+    host, or the node is disconnected.
 ```
 
 ### Cleanup Exemptions Must Be Bounded
@@ -635,9 +643,10 @@ Any condition that exempts an entry from garbage collection
      dropped task) triggers it.
 
 A condition the entry can renew for itself does not bound it.
-A connection held open indefinitely is not yet bounded (#5922); an
-entry bounded only by connection close inherits that gap, and should
-say so where it is defined.
+A peer connection held open indefinitely is not yet bounded (#5922
+bounded only unresponsive client WebSockets); an entry bounded only by
+connection close inherits that gap, and should say so where it is
+defined.
 
 Unbounded exemptions create permanent GC blind spots.
 

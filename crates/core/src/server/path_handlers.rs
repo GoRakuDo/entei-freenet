@@ -957,6 +957,10 @@ fn accessed_recently(instance_id: &ContractInstanceId) -> bool {
 /// state hash that `unpack_if_stale` compares against, and rewriting them would
 /// race a concurrent unpack. Best effort — a missing file (cold cache) or a
 /// read-only cache dir must never fail a user request.
+#[allow(
+    deprecated,
+    reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+)]
 async fn persist_cache_access_marker(hash_path: PathBuf) {
     let result = tokio::task::spawn_blocking(move || {
         filetime::set_file_mtime(&hash_path, filetime::FileTime::now())
@@ -2438,7 +2442,15 @@ async fn handle_get_response(
         Ok(Some(HostCallbackResult::Result {
             result: Err(err), ..
         })) => {
-            tracing::error!("error getting contract `{}`: {err}", instance_id.encode());
+            // Expected on a node that is offline or still joining (#4166).
+            if matches!(err.kind(), ErrorKind::EmptyRing | ErrorKind::PeerNotJoined) {
+                tracing::info!(
+                    "not connected; cannot get contract `{}`: {err}",
+                    instance_id.encode()
+                );
+            } else {
+                tracing::error!("error getting contract `{}`: {err}", instance_id.encode());
+            }
             Err(WebSocketApiError::AxumError {
                 error: err.kind().clone(),
             })
@@ -3137,6 +3149,33 @@ pub(crate) async fn shell_html_for_custom_domain_test(
     String::from_utf8(body.to_vec()).expect("shell body is UTF-8")
 }
 
+/// The hosted shell of a custom domain that is also an identity-handoff
+/// receiving origin.
+#[cfg(test)]
+pub(crate) async fn shell_html_for_trusted_domain_test(
+    contract_key: &str,
+    custom: &super::custom_domains::CustomDomainRequest,
+    handoff_source: &str,
+) -> String {
+    let token = AuthToken::generate();
+    let resp = shell_page_for(
+        &token,
+        contract_key,
+        ApiVersion::V1,
+        None,
+        None,
+        true,
+        Some(custom),
+        Some(handoff_source),
+    )
+    .expect("shell page renders")
+    .into_response();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("shell body");
+    String::from_utf8(body.to_vec()).expect("shell body is UTF-8")
+}
+
 /// Test-only shorthand for [`shell_page_for`] on a request that did not come
 /// in on a custom domain.
 #[cfg(test)]
@@ -3193,6 +3232,43 @@ fn hosted_bar_migrate_source(
     }
     .to_string()
     .replace('<', "\\u003c")
+}
+
+/// The hosted bar. `foreign_domain` is a custom domain that is not one of the
+/// operator's identity-handoff origins: there the bar names the host and has no
+/// controls that replace the access key.
+fn hosted_bar_html(foreign_domain: Option<&super::custom_domains::CustomDomainRequest>) -> String {
+    let Some(custom) = foreign_domain else {
+        return HOSTED_BAR_HTML.replace("<!--host--><!--/host-->", "");
+    };
+    let host = html_escape_attr(&custom.host);
+    let own_key = format!(
+        "This key is your login to your data on this server, at any of its addresses, \
+         and whoever controls <bdi dir=\"ltr\">{host}</bdi> can read it. \
+         Lose it and your data here can't be recovered."
+    );
+    let html = replace_marked(HOSTED_BAR_HTML, "key-text", &own_key);
+    let html = replace_marked(&html, "key-replace", "");
+    // Lets the style sheet wrap the bar, so the host name is never cut off.
+    let html = html.replacen(
+        "<div id=\"fnbar\"",
+        "<div id=\"fnbar\" class=\"fncustom\"",
+        1,
+    );
+    replace_marked(
+        &html,
+        "host",
+        &format!("<span class=\"fnhost\">You are on <bdi dir=\"ltr\">{host}</bdi>. </span>"),
+    )
+}
+
+/// Replace what lies between `<!--name-->` and `<!--/name-->` in `html`.
+fn replace_marked(html: &str, name: &str, with: &str) -> String {
+    let (open, close) = (format!("<!--{name}-->"), format!("<!--/{name}-->"));
+    match (html.split_once(&open), html.split_once(&close)) {
+        (Some((before, _)), Some((_, after))) => format!("{before}{open}{with}{close}{after}"),
+        _ => html.to_string(),
+    }
 }
 
 /// Generates the shell page HTML that wraps the contract in a sandboxed iframe.
@@ -3382,10 +3458,12 @@ fn shell_page_for(
         // this node's store, so pulling through the public origin reaches the
         // same bundle. Elsewhere the bar uses the page's own origin.
         let migrate_source = hosted_bar_migrate_source(custom_domain);
+        // An identity-handoff receiving origin is the operator's own.
+        let bar_html = hosted_bar_html(custom_domain.filter(|_| handoff_source.is_none()));
         (
             format!("\n<style>{HOSTED_BAR_STYLES}</style>"),
             format!(
-                "{HOSTED_BAR_HTML}\n<script>var FREENET_MIGRATE_SOURCE = {migrate_source};\n{HOSTED_BAR_JS}</script>"
+                "{bar_html}\n<script>var FREENET_MIGRATE_SOURCE = {migrate_source};\n{HOSTED_BAR_JS}</script>"
             ),
         )
     } else {
@@ -4075,6 +4153,10 @@ mod tests {
         assert_eq!(dir_size(root.path()), 12 * CHARGE + 100);
     }
 
+    #[allow(
+        deprecated,
+        reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+    )]
     fn set_marker_age(path: &Path, age: Duration) {
         let when = SystemTime::now() - age;
         filetime::set_file_mtime(path, filetime::FileTime::from_system_time(when))
@@ -8756,6 +8838,41 @@ mod tests {
         assert_eq!(v, "https://try.example.org</script><b>");
     }
 
+    /// On a custom domain the bar names the host and has no controls that
+    /// replace the access key.
+    #[tokio::test]
+    async fn a_custom_domain_shell_offers_no_key_restore_and_names_the_host() {
+        let key = "EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr";
+        let req = custom_domain_request("https://try.example.org");
+        let custom = shell_html_for_custom_domain_test(key, &req).await;
+        for id in ["id=\"fnrestore\"", "id=\"fnnewid\""] {
+            assert!(!custom.contains(id), "{id} must not be on a custom domain");
+        }
+        assert!(
+            custom.contains(&format!("<bdi dir=\"ltr\">{}</bdi>", req.host)),
+            "the bar must name the hostname: {custom}"
+        );
+        assert!(custom.contains("class=\"fncustom\""));
+        assert!(custom.contains("at any of its addresses"));
+        // The visitor can still back up and take their data with them.
+        for id in ["id=\"fncopy\"", "id=\"fnexport\"", "id=\"fnmigrate\""] {
+            assert!(custom.contains(id), "{id} missing: {custom}");
+        }
+
+        // The node's own hosts, and domains the operator listed as identity
+        // handoff receivers (their own), keep every control.
+        let plain = shell_html_for_handoff_test(true, None).await;
+        let trusted =
+            shell_html_for_trusted_domain_test(key, &req, "https://try.example.org").await;
+        for html in [plain, trusted] {
+            for id in ["id=\"fncopy\"", "id=\"fnrestore\"", "id=\"fnnewid\""] {
+                assert!(html.contains(id), "{id} missing: {html}");
+            }
+            assert!(!html.contains("class=\"fnhost\""));
+            assert!(!html.contains("class=\"fncustom\""));
+        }
+    }
+
     #[tokio::test]
     async fn hosted_shell_names_the_public_origin_as_migrate_source_on_a_custom_domain() {
         let key = "EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr";
@@ -8845,6 +8962,48 @@ mod tests {
             !plain.contains("Export data"),
             "non-hosted shell must not render the export control"
         );
+    }
+
+    /// Regression test for freenet/river#1118: the shell page painted no
+    /// background, so iOS Safari in dark mode showed white around a dark app
+    /// (Safari fills toolbars, safe areas and overscroll from the top-level
+    /// page). Substring pin only: `shell-theme.spec.ts` checks what browsers
+    /// actually paint.
+    #[tokio::test]
+    async fn shell_page_background_follows_dark_mode_and_app_frame_stays_white() {
+        let token = AuthToken::generate();
+        for hosted in [false, true] {
+            let html = response_body(
+                shell_page(&token, "testkey123", ApiVersion::V1, None, None, hosted).unwrap(),
+            )
+            .await;
+            // The shell's own style block is the first one; hosted mode adds a
+            // second for its bar.
+            let style = html
+                .split_once("<style>")
+                .and_then(|(_, rest)| rest.split_once("</style>"))
+                .map(|(style, _)| style)
+                .expect("shell style block");
+            assert!(
+                style.contains("@media (prefers-color-scheme:dark){html,body{background:#0a0a0b}}"),
+                "hosted={hosted}: dark background rule missing: {style}"
+            );
+            // An app that paints no background shows whatever is behind its
+            // transparent frame, and expects white there.
+            assert!(
+                style.contains("#app{background:#fff}"),
+                "hosted={hosted}: app frame must stay white: {style}"
+            );
+            // Declaring a color-scheme on the shell would give the frame of
+            // every app that declares none an opaque canvas of the other scheme.
+            assert!(
+                !style
+                    .replace("prefers-color-scheme", "")
+                    .contains("color-scheme"),
+                "hosted={hosted}: the shell must not declare color-scheme: {style}"
+            );
+            assert!(!html.contains(r#"name="color-scheme""#));
+        }
     }
 
     #[tokio::test]

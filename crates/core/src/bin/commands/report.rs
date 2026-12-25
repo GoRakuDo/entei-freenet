@@ -267,6 +267,12 @@ pub struct LogContents {
     /// rather than by the time window the node's logs use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapper_log: Option<String>,
+    /// Why logs are missing or incomplete: the log directory or a log file
+    /// (the wrapper log included) could not be read, or there was nothing
+    /// there. Without it every one of those looks like a node that logged
+    /// `0 bytes` (#5234).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs_error: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -374,7 +380,7 @@ impl ReportCommand {
             user_message,
             home_rewritten: false,
         };
-        sanitize_report(&mut report, &home_spellings());
+        sanitize_report(&mut report, &home_spellings(), &login_names());
         Ok(report)
     }
 
@@ -383,12 +389,26 @@ impl ReportCommand {
             .or_else(get_log_dir)
             .context("Unsupported platform for log collection")?;
 
-        // Find log files - support both legacy names and rolling log patterns
-        let main_log_files = find_log_files(&log_dir, "freenet");
-        let error_log_files = find_log_files(&log_dir, "freenet.error");
+        let mut problems = LogProblems::default();
 
-        let (main_log, main_log_original_size) = read_and_merge_log_files(&main_log_files);
-        let (error_log, error_log_original_size) = read_and_merge_log_files(&error_log_files);
+        // Find log files - support both legacy names and rolling log patterns
+        let main_log_files = find_log_files(&log_dir, "freenet", &mut problems);
+        let error_log_files = find_log_files(&log_dir, "freenet.error", &mut problems);
+
+        let (main_log, main_log_original_size) =
+            read_and_merge_log_files(&main_log_files, &mut problems);
+        let (error_log, error_log_original_size) =
+            read_and_merge_log_files(&error_log_files, &mut problems);
+
+        // Nothing failed, yet there may be nothing to send: say which it is.
+        if problems.0.is_empty() {
+            if main_log_files.is_empty() && error_log_files.is_empty() {
+                problems.push(format!("no log files found in {}", log_dir.display()));
+            } else if main_log_original_size + error_log_original_size == 0 {
+                problems.push(format!("log files are empty in {}", log_dir.display()));
+            }
+        }
+        let wrapper_log = read_wrapper_log_tail(&log_dir, MAX_WRAPPER_LOG_SIZE, &mut problems);
 
         // Calculate filtered content sizes
         let main_log_size = main_log.as_ref().map(|s| s.len() as u64).unwrap_or(0);
@@ -401,7 +421,8 @@ impl ReportCommand {
             error_log_size_bytes: error_log_size,
             main_log_original_size_bytes: main_log_original_size,
             error_log_original_size_bytes: error_log_original_size,
-            wrapper_log: read_wrapper_log_tail(&log_dir, MAX_WRAPPER_LOG_SIZE),
+            wrapper_log,
+            logs_error: problems.into_message(),
         })
     }
 
@@ -656,19 +677,25 @@ fn summary_lines(report: &DiagnosticReport) -> Vec<String> {
     let filtered_size = report.logs.main_log_size_bytes + report.logs.error_log_size_bytes;
     let original_size =
         report.logs.main_log_original_size_bytes + report.logs.error_log_original_size_bytes;
+    let contents = log_contents(report.home_rewritten);
+    // The note on what logs contain stays whenever any log is sent.
+    let nothing_sent = filtered_size == 0 && report.logs.wrapper_log.is_none();
+    let detail = match &report.logs.logs_error {
+        Some(error) if nothing_sent => error.clone(),
+        Some(error) => format!("{contents}; incomplete: {error}"),
+        None => contents.to_string(),
+    };
     if original_size > filtered_size {
         lines.push(format!(
-            "  - Logs: {} (last {} min of {} on disk; {})",
+            "  - Logs: {} (last {} min of {} on disk; {detail})",
             format_bytes(filtered_size),
             LOG_RETENTION_MINUTES,
             format_bytes(original_size),
-            log_contents(report.home_rewritten)
         ));
     } else {
         lines.push(format!(
-            "  - Logs: {} ({})",
-            format_bytes(filtered_size),
-            log_contents(report.home_rewritten)
+            "  - Logs: {} ({detail})",
+            format_bytes(filtered_size)
         ));
     }
     if let Some(wrapper) = &report.logs.wrapper_log {
@@ -724,41 +751,61 @@ const LOCAL_FILE_PERMISSIONS: &str =
 fn log_contents(home_rewritten: bool) -> &'static str {
     if home_rewritten {
         "they include peer IP addresses, peer ids, contract keys and file paths; your \
-         home directory is shown as ~ and user names under /home, /Users and \
-         C:\\Users as <user>, other paths are sent as they are"
+         home directory is shown as ~ and user names in home and profile directories \
+         (/home, /Users, /media, C:\\Users) as <user>, as are most other mentions of \
+         your user name; other paths are sent as they are"
     } else {
         "they include peer IP addresses, peer ids, contract keys and file paths; user \
-         names under /home, /Users and C:\\Users are shown as <user>, other paths may \
-         contain your user name"
+         names in home and profile directories (/home, /Users, /media, C:\\Users) are \
+         shown as <user>, as are most other mentions of your user name; other paths \
+         may contain your user name"
     }
 }
 
 /// Everything that leaves the machine is made safe here, on the one report
 /// both `--local` and the upload use: the config is redacted
 /// ([`redact_config`]), and user names are taken out of paths in every
-/// free-text field the node or updater wrote ([`scrub_paths`]), since the
+/// free-text field the node or updater wrote ([`scrub_paths_with`]), since the
 /// node logs its database and cache paths at INFO on every start. `homes`
 /// are this user's home directory as spelled on this machine
 /// ([`home_spellings`]). The user's own description is left as typed.
-fn sanitize_report(report: &mut DiagnosticReport, homes: &[String]) {
+fn sanitize_report(report: &mut DiagnosticReport, homes: &[String], logins: &[String]) {
     report.config = report.config.as_deref().map(redact_config);
+    let names = own_names(homes, logins);
     for text in [
         &mut report.logs.main_log,
         &mut report.logs.error_log,
         &mut report.logs.wrapper_log,
+        &mut report.logs.logs_error,
         &mut report.network_status,
         &mut report.network_status_error,
         &mut report.auto_update_status,
-        &mut report.config,
     ]
     .into_iter()
     .flatten()
     {
-        *text = scrub_paths(text, homes);
+        *text = scrub_paths_with(text, homes, &names);
+    }
+    // The config's keys are fixed and its values already redacted, so the
+    // own-name pass would only mangle keys (`max-...` for a user `max`).
+    if let Some(config) = report.config.as_mut() {
+        *config = scrub_paths_with(config, homes, &[]);
     }
     report.home_rewritten = homes.iter().any(|home| usable_home(home).is_some());
     report.logs.main_log_size_bytes = report.logs.main_log.as_ref().map_or(0, |l| l.len() as u64);
     report.logs.error_log_size_bytes = report.logs.error_log.as_ref().map_or(0, |l| l.len() as u64);
+}
+
+/// The login names this process runs under, from the environment
+/// (`USER`, `USERNAME`, `LOGNAME`, and `SUDO_USER` for a report run under
+/// sudo). The profile folder can differ from the login (`bob.CORP`, a
+/// Microsoft account's `bobsm`), so the home alone does not name the user.
+fn login_names() -> Vec<String> {
+    ["USER", "USERNAME", "LOGNAME", "SUDO_USER"]
+        .iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 /// This user's home directory as logs can spell it: as `home_dir` reports it
@@ -891,32 +938,251 @@ fn replace_at_boundary(
     out
 }
 
-/// The directories whose next segment is a user name, lower-cased. The
-/// Windows one matches at any escaping depth (`\Users\`, `\\Users\\`,
-/// `\\\\Users\\\\`): it is found inside each, and the separator run after it
-/// is skipped.
-const USER_DIR_PREFIXES: &[&str] = &["/home/", "/users/", "\\users\\"];
+/// How a user name after a [`USER_DIRS`] prefix ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameKind {
+    /// A Unix login name: no spaces, ends at any path boundary
+    /// ([`segment_len`]).
+    Login,
+    /// A macOS or Windows profile name, which can contain spaces: runs to
+    /// the next separator ([`profile_len`]).
+    Profile,
+}
 
-/// Profile directories under `/Users` and `C:\Users` that belong to no one.
-const SHARED_PROFILE_NAMES: &[&str] = &["shared", "public", "default", "default user", "all users"];
+/// Where a [`USER_DIRS`] prefix counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    /// Anywhere, including deeper in a path (`/var/home/x`, `D:\Users\x`).
+    Anywhere,
+    /// Only where it starts an absolute path, or follows a root known to
+    /// hold user directories ([`follows_user_dir_root`]), so a URL's
+    /// `/users/` or `/media/` is left alone.
+    PathStart,
+}
 
-/// Replaces the user-name segment after any [`USER_DIR_PREFIXES`] entry with
+/// Which shared profile names a [`USER_DIRS`] entry exempts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shared {
+    /// None: every name is an account.
+    None,
+    /// `C:\Users`, or `/Users` (macOS) unless a drive letter precedes it.
+    Users,
+    /// `C:\Documents and Settings`.
+    DocumentsAndSettings,
+}
+
+/// A directory whose next path segment is a user name.
+struct UserDir {
+    /// Lower-cased.
+    prefix: &'static str,
+    name: NameKind,
+    anchor: Anchor,
+    shared: Shared,
+}
+
+/// The directories whose next segment is a user name. The Windows ones
+/// match at any escaping depth (`\Users\`, `\\Users\\`, `\\\\Users\\\\`):
+/// each is found inside the others, and the separator run after it is
+/// skipped. The `\/` entries are JSON with escaped slashes.
+const USER_DIRS: &[UserDir] = &[
+    UserDir {
+        prefix: "/home/",
+        name: NameKind::Login,
+        anchor: Anchor::Anywhere,
+        shared: Shared::None,
+    },
+    UserDir {
+        prefix: "\\/home\\/",
+        name: NameKind::Login,
+        anchor: Anchor::Anywhere,
+        shared: Shared::None,
+    },
+    UserDir {
+        prefix: "/media/",
+        name: NameKind::Login,
+        anchor: Anchor::PathStart,
+        shared: Shared::None,
+    },
+    UserDir {
+        prefix: "\\/media\\/",
+        name: NameKind::Login,
+        anchor: Anchor::PathStart,
+        shared: Shared::None,
+    },
+    UserDir {
+        prefix: "/users/",
+        name: NameKind::Profile,
+        anchor: Anchor::PathStart,
+        shared: Shared::Users,
+    },
+    UserDir {
+        prefix: "\\/users\\/",
+        name: NameKind::Profile,
+        anchor: Anchor::PathStart,
+        shared: Shared::Users,
+    },
+    UserDir {
+        prefix: "\\users\\",
+        name: NameKind::Profile,
+        anchor: Anchor::Anywhere,
+        shared: Shared::Users,
+    },
+    UserDir {
+        prefix: "\\documents and settings\\",
+        name: NameKind::Profile,
+        anchor: Anchor::Anywhere,
+        shared: Shared::DocumentsAndSettings,
+    },
+    UserDir {
+        prefix: "/documents and settings/",
+        name: NameKind::Profile,
+        anchor: Anchor::Anywhere,
+        shared: Shared::DocumentsAndSettings,
+    },
+    UserDir {
+        prefix: "\\/documents and settings\\/",
+        name: NameKind::Profile,
+        anchor: Anchor::Anywhere,
+        shared: Shared::DocumentsAndSettings,
+    },
+    UserDir {
+        prefix: "\\home\\",
+        name: NameKind::Login,
+        anchor: Anchor::PathStart,
+        shared: Shared::None,
+    },
+    UserDir {
+        prefix: "\\docume~1\\",
+        name: NameKind::Profile,
+        anchor: Anchor::Anywhere,
+        shared: Shared::DocumentsAndSettings,
+    },
+];
+
+/// Profiles under `C:\Users` that Windows owns. An account with one of these
+/// names gets a different folder (`Public.HOST`), so the whole name is never
+/// a person's.
+const WINDOWS_SHARED_PROFILES: &[&str] = &["public", "default", "default user", "all users"];
+
+/// The one profile under macOS `/Users` that macOS owns. `Public` and
+/// `Default` there can be real accounts, so they are removed.
+const MACOS_SHARED_PROFILES: &[&str] = &["shared"];
+
+/// Profiles under `C:\Documents and Settings` that Windows owns.
+const XP_SHARED_PROFILES: &[&str] = &[
+    "all users",
+    "default user",
+    "localservice",
+    "networkservice",
+];
+
+/// The shared profile names exempt for `dir` when `before_lower` (the
+/// lower-cased text before the prefix) precedes it.
+fn shared_profiles(dir: &UserDir, before_lower: &str) -> &'static [&'static str] {
+    match dir.shared {
+        Shared::None => &[],
+        Shared::DocumentsAndSettings => XP_SHARED_PROFILES,
+        Shared::Users if dir.prefix.starts_with('\\') && !dir.prefix.starts_with("\\/") => {
+            WINDOWS_SHARED_PROFILES
+        }
+        Shared::Users if ends_with_drive(before_lower) => WINDOWS_SHARED_PROFILES,
+        Shared::Users => MACOS_SHARED_PROFILES,
+    }
+}
+
+/// Whether `before` ends with a drive letter and colon (`C:`).
+fn ends_with_drive(before: &str) -> bool {
+    let bytes = before.as_bytes();
+    bytes.len() >= 2
+        && bytes[bytes.len() - 1] == b':'
+        && bytes[bytes.len() - 2].is_ascii_alphabetic()
+        && (bytes.len() == 2 || !bytes[bytes.len() - 3].is_ascii_alphanumeric())
+}
+
+/// Whether lower-cased `before` ends with a root that holds user
+/// directories below it, though it is not where a path starts: a `file://`
+/// URL, a WSL drive mount (`/mnt/c`), the macOS data volume, a mounted
+/// macOS volume (`/Volumes/Macintosh HD`), or `/run` (`/run/media/<user>`),
+/// each possibly with escaped slashes.
+fn follows_user_dir_root(before_lower: &str) -> bool {
+    // Only the end of the text matters; looking at all of it made each call
+    // O(n), and a large log holds many URLs with `/media/` in them.
+    let mut start = before_lower.len().saturating_sub(ROOT_LOOKBEHIND);
+    while !before_lower.is_char_boundary(start) {
+        start += 1;
+    }
+    let before = before_lower[start..].replace("\\/", "/");
+    if before.ends_with("file://") {
+        return true;
+    }
+    // A root that must itself start a path, so a URL's `/api/run` is not one.
+    let rooted = |root: &str| before.strip_suffix(root).is_some_and(starts_path);
+    if rooted("/run") || rooted("/system/volumes/data") {
+        return true;
+    }
+    // A drive mount: WSL `/mnt/c`, Cygwin `/cygdrive/c`, MSYS `/c`.
+    if let Some(drive) = before.strip_suffix(|c: char| c.is_ascii_alphabetic()) {
+        if drive.ends_with("/mnt/") || drive.ends_with("/cygdrive/") {
+            return true;
+        }
+        if let Some(rest) = drive.strip_suffix('/') {
+            if starts_path(rest) {
+                return true;
+            }
+        }
+    }
+    // A WSL distribution's share, `\\wsl.localhost\<distro>` or
+    // `\\wsl$\<distro>`, at any escaping depth.
+    let collapsed = collapse_backslashes(&before_lower[start..]);
+    for root in ["\\wsl.localhost\\", "\\wsl$\\"] {
+        if let Some(at) = collapsed.rfind(root) {
+            let distro = &collapsed[at + root.len()..];
+            if !distro.is_empty() && !distro.contains('\\') {
+                return true;
+            }
+        }
+    }
+    // A mounted macOS volume, `/Volumes/<name>`.
+    before.rfind("/volumes/").is_some_and(|at| {
+        let name = &before[at + "/volumes/".len()..];
+        !name.is_empty() && !name.contains('/') && starts_path(&before[..at])
+    })
+}
+
+/// `text` with each run of backslashes reduced to one, so a path escaped
+/// any number of times reads as written.
+fn collapse_backslashes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c != '\\' || !out.ends_with('\\') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// How far [`follows_user_dir_root`] looks back for a root.
+const ROOT_LOOKBEHIND: usize = 512;
+
+/// Replaces the user-name segment after any [`USER_DIRS`] entry with
 /// `<user>`, whoever's it is (the node may run as another account than the
-/// one sending the report), matching the prefix case-insensitively. `/users/`
-/// counts only where it starts an absolute path, so a URL's `/users/` is
-/// left alone; [`SHARED_PROFILE_NAMES`] are kept. One pass: each prefix's
-/// next hit is cached and only searched again once the scan passes it.
+/// one sending the report), matching the prefix case-insensitively. A
+/// [`Anchor::PathStart`] entry counts only where it starts an absolute path
+/// or follows a [`follows_user_dir_root`] root, so a URL's `/users/` is left
+/// alone; the names [`shared_profiles`] exempts are kept. One pass: each
+/// prefix's next hit is cached and only searched again once the scan passes
+/// it.
 fn scrub_user_segments(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let find_from = |prefix: &str, from: usize| lower[from..].find(prefix).map(|i| from + i);
-    let mut next: Vec<Option<usize>> = USER_DIR_PREFIXES.iter().map(|p| find_from(p, 0)).collect();
+    let mut next: Vec<Option<usize>> = USER_DIRS.iter().map(|d| find_from(d.prefix, 0)).collect();
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut scan = 0;
     loop {
-        for (hit, prefix) in next.iter_mut().zip(USER_DIR_PREFIXES) {
+        for (hit, dir) in next.iter_mut().zip(USER_DIRS) {
             if hit.is_some_and(|at| at < scan) {
-                *hit = find_from(prefix, scan);
+                *hit = find_from(dir.prefix, scan);
             }
         }
         let Some((index, at)) = next
@@ -927,30 +1193,27 @@ fn scrub_user_segments(text: &str) -> String {
         else {
             break;
         };
-        let prefix = USER_DIR_PREFIXES[index];
+        let dir = &USER_DIRS[index];
         // Past the prefix, and past any further separators (escaping).
         let name_start = at
-            + prefix.len()
-            + text[at + prefix.len()..]
+            + dir.prefix.len()
+            + text[at + dir.prefix.len()..]
                 .find(|c| c != '\\' && c != '/')
-                .unwrap_or(text.len() - at - prefix.len());
+                .unwrap_or(text.len() - at - dir.prefix.len());
         scan = at + 1;
-        if prefix == "/users/" && !starts_path(&text[..at]) {
+        if dir.anchor == Anchor::PathStart
+            && !starts_path(&text[..at])
+            && !follows_user_dir_root(&lower[..at])
+        {
             continue;
         }
-        // Linux user names have no spaces; macOS and Windows profile names
-        // can ("John Smith"), so there the name runs to the next separator.
-        let name_len = if prefix == "/home/" {
-            segment_len(&text[name_start..])
-        } else {
-            profile_len(&text[name_start..], path_opener(&text[..at]))
+        let name_len = match dir.name {
+            NameKind::Login => segment_len(&text[name_start..]),
+            NameKind::Profile => profile_len(&text[name_start..], path_opener(&text[..at])),
         };
         // Only a whole name is a shared profile: "Public Jones" is a user.
         let name = &lower[name_start..name_start + name_len];
-        // Shared profiles exist only under `/Users` and `C:\Users`; under
-        // `/home/` every name is an account.
-        let shared = prefix != "/home/" && SHARED_PROFILE_NAMES.contains(&name);
-        if shared || name_len == 0 {
+        if name_len == 0 || shared_profiles(dir, &lower[..at]).contains(&name) {
             continue;
         }
         out.push_str(&text[copied..name_start]);
@@ -959,6 +1222,229 @@ fn scrub_user_segments(text: &str) -> String {
         scan = copied;
     }
     out.push_str(&text[copied..]);
+    out
+}
+
+/// Percent-encoded user directories (`%2Fhome%2F`, `%5CUsers%5C`), lower-
+/// cased. A name there has no raw spaces (`%20`), so it ends at the next
+/// encoded separator or quote, or at a raw boundary or URL delimiter.
+const PERCENT_USER_DIRS: &[&str] = &[
+    "%2fhome%2f",
+    "%2fmedia%2f",
+    "%2fusers%2f",
+    "%5cusers%5c",
+    "%5cdocuments%20and%20settings%5c",
+];
+
+/// Replaces the user name after any [`PERCENT_USER_DIRS`] entry with
+/// `<user>`. Shared profile names are exempt as in [`scrub_user_segments`].
+fn scrub_percent_encoded(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let find_from = |prefix: &str, from: usize| lower[from..].find(prefix).map(|i| from + i);
+    let mut next: Vec<Option<usize>> = PERCENT_USER_DIRS.iter().map(|p| find_from(p, 0)).collect();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut scan = 0;
+    loop {
+        for (hit, prefix) in next.iter_mut().zip(PERCENT_USER_DIRS) {
+            if hit.is_some_and(|at| at < scan) {
+                *hit = find_from(prefix, scan);
+            }
+        }
+        let Some((prefix, at)) = next
+            .iter()
+            .zip(PERCENT_USER_DIRS)
+            .filter_map(|(hit, prefix)| hit.map(|at| (*prefix, at)))
+            .min_by_key(|&(_, at)| at)
+        else {
+            break;
+        };
+        let mut name_start = at + prefix.len();
+        while lower[name_start..].starts_with("%2f") || lower[name_start..].starts_with("%5c") {
+            name_start += 3;
+        }
+        // Search for an encoded stop only up to the first raw one, so each
+        // hit costs the length of the name and not of the rest of the text.
+        let rest = &lower[name_start..];
+        let raw_end = rest
+            .find(|c: char| is_path_boundary(c) || matches!(c, '&' | '?' | '#'))
+            .unwrap_or(rest.len());
+        let name_len = ["%2f", "%5c", "%22"]
+            .iter()
+            .filter_map(|stop| rest[..raw_end].find(stop))
+            .min()
+            .unwrap_or(raw_end);
+        scan = at + 1;
+        let name = rest[..name_len].replace("%20", " ");
+        let shared: &[&str] = match prefix {
+            "%5cusers%5c" => WINDOWS_SHARED_PROFILES,
+            "%2fusers%2f" if lower[..at].ends_with("%3a") => WINDOWS_SHARED_PROFILES,
+            "%2fusers%2f" => MACOS_SHARED_PROFILES,
+            "%5cdocuments%20and%20settings%5c" => XP_SHARED_PROFILES,
+            _ => &[],
+        };
+        if name_len == 0 || shared.contains(&name.as_str()) {
+            continue;
+        }
+        out.push_str(&text[copied..name_start]);
+        out.push_str("<user>");
+        copied = name_start + name_len;
+        scan = copied;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Replaces `bob` in `~bob/...`, another account's home spelled with a
+/// tilde, with `<user>`. Only where the `~` starts a path and the name
+/// starts with a letter and is followed by a separator, so `~/x`, `~5/10`
+/// and an 8.3 name's `~1\` are left alone.
+fn scrub_tilde_users(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in text.match_indices('~') {
+        if at < copied || !starts_path(&text[..at]) {
+            continue;
+        }
+        let rest = &text[at + 1..];
+        if !rest.starts_with(char::is_alphabetic) {
+            continue;
+        }
+        let len = rest
+            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            .unwrap_or(rest.len());
+        if !rest[len..].starts_with(['/', '\\']) {
+            continue;
+        }
+        out.push_str(&text[copied..=at]);
+        out.push_str("<user>");
+        copied = at + 1 + len;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Account names too generic to remove from text: a service account named
+/// `freenet` or `root` would otherwise blank words in every log line, and
+/// these names identify no one.
+const GENERIC_ACCOUNT_NAMES: &[&str] = &[
+    "admin",
+    "administrator",
+    "app",
+    "azureuser",
+    "centos",
+    "codespace",
+    "core",
+    "daemon",
+    "data",
+    "debian",
+    "deck",
+    "default",
+    "docker",
+    "fedora",
+    "freenet",
+    "guest",
+    "home",
+    "local",
+    "localservice",
+    "networkservice",
+    "node",
+    "nobody",
+    "opc",
+    "owner",
+    "pi",
+    "public",
+    "root",
+    "runner",
+    "service",
+    "shared",
+    "system",
+    "systemprofile",
+    "test",
+    "ubuntu",
+    "user",
+    "users",
+    "vagrant",
+    "www",
+];
+
+/// This user's names: the last component of each of `homes` that sits
+/// directly under a user directory (`/home/x`, `/Users/x`, `C:\Users\x`; a
+/// home such as `/tmp` or `/var/empty` names no one), and each of `logins`.
+/// Kept when at least three characters, not all digits and not
+/// [`GENERIC_ACCOUNT_NAMES`].
+fn own_names(homes: &[String], logins: &[String]) -> Vec<String> {
+    let from_homes = homes
+        .iter()
+        .filter_map(|home| usable_home(home))
+        .filter_map(|home| {
+            let mut parts = home.rsplit(['/', '\\']);
+            let name = parts.next()?;
+            let parent = parts.next()?.to_ascii_lowercase();
+            ["home", "users", "documents and settings"]
+                .contains(&parent.as_str())
+                .then_some(name)
+        });
+    let mut names: Vec<String> = from_homes
+        .chain(logins.iter().map(String::as_str))
+        .map(str::to_ascii_lowercase)
+        .filter(|name| {
+            name.chars().count() >= 3
+                && !name.chars().all(|c| c.is_ascii_digit())
+                && !GENERIC_ACCOUNT_NAMES.contains(&name.as_str())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Whether `c` joins a name to a longer identifier, so the match is not the
+/// name on its own: a letter, digit, `_` or `-` (`max-connections`,
+/// `freenet-core`). A single `:` does not (`user:bob`, `bob:x:1000`); a
+/// Rust path's `::` does ([`joined_by_path_separator`]).
+fn joins_identifier(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// Whether a Rust path separator `::` adjoins a match: `before` (the text
+/// before it) ends with one, or `after` (the text after it) starts with one
+/// (`crate::max`, `max::Config`).
+fn joined_by_path_separator(before: &str, after: &str) -> bool {
+    before.ends_with("::") || after.starts_with("::")
+}
+
+/// Replaces each of `names` (lower-cased) where it appears on its own
+/// ([`joins_identifier`]), ASCII case-insensitively, with `<user>`: this
+/// user's name outside a path, as in `running as alice` or `CORP\alice`.
+fn scrub_own_names(text: &str, names: &[String]) -> String {
+    let mut out = text.to_string();
+    for name in names {
+        let lower = out.to_ascii_lowercase();
+        let mut next = String::with_capacity(out.len());
+        let mut copied = 0;
+        for (at, _) in lower.match_indices(name.as_str()) {
+            let end = at + name.len();
+            let before_ok = out[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !joins_identifier(c));
+            // A name followed by `=` is a key (`max=10`), not a value.
+            let after_ok = out[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !joins_identifier(c) && c != '=');
+            let in_path = joined_by_path_separator(&out[..at], &out[end..]);
+            if at < copied || !before_ok || !after_ok || in_path {
+                continue;
+            }
+            next.push_str(&out[copied..at]);
+            next.push_str("<user>");
+            copied = end;
+        }
+        next.push_str(&out[copied..]);
+        out = next;
+    }
     out
 }
 
@@ -1009,8 +1495,11 @@ fn profile_len(text: &str, opener: Option<char>) -> usize {
 /// in the spellings a log can carry it (as is, `\` doubled, `/` separators;
 /// case-insensitively for a Windows path), longest first so a home that is
 /// a prefix of another spelling cannot split it; then any other user's
-/// name under [`USER_DIR_PREFIXES`] becomes `<user>`.
-fn scrub_paths(text: &str, homes: &[String]) -> String {
+/// name under [`USER_DIRS`] (also percent-encoded, and as `~name/`) becomes
+/// `<user>`, and so does this user's own name ([`own_names`]) wherever it
+/// stands on its own.
+/// `names` are the own names to remove ([`own_names`]); `&[]` for none.
+fn scrub_paths_with(text: &str, homes: &[String], names: &[String]) -> String {
     let mut spellings: Vec<(String, bool, bool)> = Vec::new();
     for home in homes.iter().filter_map(|home| usable_home(home)) {
         let windows = home.contains('\\') || home.as_bytes().get(1) == Some(&b':');
@@ -1026,7 +1515,8 @@ fn scrub_paths(text: &str, homes: &[String]) -> String {
     for (spelling, windows, profile) in spellings {
         out = replace_at_boundary(&out, &spelling, "~", windows, profile);
     }
-    scrub_user_segments(&out)
+    let out = scrub_tilde_users(&scrub_percent_encoded(&scrub_user_segments(&out)));
+    scrub_own_names(&out, names)
 }
 
 /// Whether `home`'s last component sits directly under a `Users`
@@ -1142,37 +1632,82 @@ pub(super) fn printable_error_body(body: &str) -> String {
     shown
 }
 
+/// How many log collection failures the report spells out; the rest are
+/// counted. Every rotated file fails the same way when permissions are wrong.
+const MAX_LOG_PROBLEMS: usize = 3;
+
+/// What went wrong while collecting logs, for [`LogContents::logs_error`].
+#[derive(Default)]
+struct LogProblems(Vec<String>);
+
+impl LogProblems {
+    /// Records `problem` once: each log prefix lists the same directory.
+    fn push(&mut self, problem: String) {
+        if !self.0.contains(&problem) {
+            self.0.push(problem);
+        }
+    }
+
+    fn failed(&mut self, action: &str, path: &Path, error: &io::Error) {
+        self.push(format!("cannot {action} {}: {error}", path.display()));
+    }
+
+    fn into_message(self) -> Option<String> {
+        let more = self.0.len().saturating_sub(MAX_LOG_PROBLEMS);
+        let shown: Vec<_> = self.0.into_iter().take(MAX_LOG_PROBLEMS).collect();
+        let mut message = (!shown.is_empty()).then(|| shown.join("; "))?;
+        if more > 0 {
+            message.push_str(&format!("; and {more} more"));
+        }
+        Some(message)
+    }
+}
+
 /// Find log files matching the given prefix.
 /// Supports both legacy format (freenet.log) and rolling format (freenet.YYYY-MM-DD.log).
 /// Returns files sorted by modification time (newest first).
-fn find_log_files(log_dir: &PathBuf, prefix: &str) -> Vec<PathBuf> {
+fn find_log_files(log_dir: &PathBuf, prefix: &str, problems: &mut LogProblems) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    let listing = fs::read_dir(log_dir);
 
     // Check for legacy file first
     let legacy_path = log_dir.join(format!("{}.log", prefix));
-    if legacy_path.exists() {
-        files.push(legacy_path);
+    match legacy_path.try_exists() {
+        Ok(true) => files.push(legacy_path),
+        Ok(false) => {}
+        // When the directory cannot be listed, that error says it all.
+        Err(error) if listing.is_ok() => problems.failed("stat", &legacy_path, &error),
+        Err(_) => {}
     }
 
     // Look for rolling log files (freenet.YYYY-MM-DD.log or freenet.YYYY-MM-DD-HH.log pattern)
-    if let Ok(entries) = fs::read_dir(log_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                // Match pattern: prefix.YYYY-MM-DD.log (daily) or prefix.YYYY-MM-DD-HH.log (hourly)
-                if name.starts_with(prefix)
-                    && name.ends_with(".log")
-                    && name.len() > prefix.len() + 5
-                {
-                    // Check if it has a date pattern (daily: 11 chars, hourly: 14 chars)
-                    let middle = &name[prefix.len()..name.len() - 4];
-                    if middle.starts_with('.') && (middle.len() == 11 || middle.len() == 14) {
-                        // .YYYY-MM-DD or .YYYY-MM-DD-HH
-                        files.push(path);
+    match listing {
+        Ok(entries) => {
+            for entry in entries {
+                let path = match entry {
+                    Ok(entry) => entry.path(),
+                    Err(error) => {
+                        problems.failed("list log directory", log_dir, &error);
+                        continue;
+                    }
+                };
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    // Match pattern: prefix.YYYY-MM-DD.log (daily) or prefix.YYYY-MM-DD-HH.log (hourly)
+                    if name.starts_with(prefix)
+                        && name.ends_with(".log")
+                        && name.len() > prefix.len() + 5
+                    {
+                        // Check if it has a date pattern (daily: 11 chars, hourly: 14 chars)
+                        let middle = &name[prefix.len()..name.len() - 4];
+                        if middle.starts_with('.') && (middle.len() == 11 || middle.len() == 14) {
+                            // .YYYY-MM-DD or .YYYY-MM-DD-HH
+                            files.push(path);
+                        }
                     }
                 }
             }
         }
+        Err(error) => problems.failed("list log directory", log_dir, &error),
     }
 
     // Sort by modification time, newest first
@@ -1188,11 +1723,17 @@ fn find_log_files(log_dir: &PathBuf, prefix: &str) -> Vec<PathBuf> {
 /// The last `max_bytes` of the newest service wrapper log
 /// (`freenet-wrapper.YYYY-MM-DD.log`), starting at a line boundary, or `None`
 /// when there is none.
-fn read_wrapper_log_tail(log_dir: &PathBuf, max_bytes: usize) -> Option<String> {
-    let newest = find_log_files(log_dir, "freenet-wrapper")
+fn read_wrapper_log_tail(
+    log_dir: &PathBuf,
+    max_bytes: usize,
+    problems: &mut LogProblems,
+) -> Option<String> {
+    let newest = find_log_files(log_dir, "freenet-wrapper", problems)
         .into_iter()
         .next()?;
-    let bytes = fs::read(newest).ok()?;
+    let bytes = fs::read(&newest)
+        .map_err(|error| problems.failed("read", &newest, &error))
+        .ok()?;
     let start = bytes.len().saturating_sub(max_bytes);
     let tail = &bytes[start..];
     let tail = match (start > 0, tail.iter().position(|&b| b == b'\n')) {
@@ -1205,7 +1746,10 @@ fn read_wrapper_log_tail(log_dir: &PathBuf, max_bytes: usize) -> Option<String> 
 /// Read and merge multiple log files, filtering to the last 30 minutes.
 /// Returns (merged_content, total_original_size).
 /// Applies MAX_TOTAL_LOG_SIZE limit, keeping most recent entries if exceeded.
-fn read_and_merge_log_files(files: &[PathBuf]) -> (Option<String>, u64) {
+fn read_and_merge_log_files(
+    files: &[PathBuf],
+    problems: &mut LogProblems,
+) -> (Option<String>, u64) {
     if files.is_empty() {
         return (None, 0);
     }
@@ -1217,7 +1761,7 @@ fn read_and_merge_log_files(files: &[PathBuf]) -> (Option<String>, u64) {
     // This way, most recent entries are at the end, and truncating from the beginning
     // preserves the most recent (most relevant) logs.
     for file in files.iter().rev() {
-        let (content, size) = read_log_file(file);
+        let (content, size) = read_log_file(file, problems);
         total_original_size += size;
         if let Some(content) = content {
             all_content.push(content);
@@ -1262,16 +1806,22 @@ fn read_and_merge_log_files(files: &[PathBuf]) -> (Option<String>, u64) {
 /// If the file contains no parseable timestamps (e.g., panic backtraces,
 /// stderr output), the entire file is included so that crash diagnostics
 /// are never silently discarded.
-fn read_log_file(path: &PathBuf) -> (Option<String>, u64) {
+fn read_log_file(path: &PathBuf, problems: &mut LogProblems) -> (Option<String>, u64) {
     let metadata = match fs::metadata(path) {
         Ok(m) => m,
-        Err(_) => return (None, 0),
+        Err(error) => {
+            problems.failed("stat", path, &error);
+            return (None, 0);
+        }
     };
     let original_size = metadata.len();
 
     let file = match fs::File::open(path) {
         Ok(f) => f,
-        Err(_) => return (None, original_size),
+        Err(error) => {
+            problems.failed("open", path, &error);
+            return (None, original_size);
+        }
     };
 
     let cutoff = Utc::now() - Duration::minutes(LOG_RETENTION_MINUTES);
@@ -1285,7 +1835,13 @@ fn read_log_file(path: &PathBuf) -> (Option<String>, u64) {
     for line in reader.lines() {
         let line = match line {
             Ok(l) => l,
-            Err(_) => continue,
+            // A line that is not UTF-8 is consumed, so the next one can be read.
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+            // Any other error can repeat forever without advancing.
+            Err(error) => {
+                problems.failed("read", path, &error);
+                break;
+            }
         };
 
         // Try to extract timestamp from this line
@@ -1622,6 +2178,7 @@ mod tests {
                 main_log_original_size_bytes: 0,
                 error_log_original_size_bytes: 0,
                 wrapper_log: None,
+                logs_error: None,
             },
             config: None,
             network_status: None,
@@ -2011,6 +2568,7 @@ mod tests {
                 main_log_original_size_bytes: 100,
                 error_log_original_size_bytes: 0,
                 wrapper_log: None,
+                logs_error: None,
             },
             config: None,
             network_status: None,
@@ -2314,7 +2872,7 @@ ws-api-port = 8080
         fs::write(log_dir.join("other.log"), "unrelated").unwrap();
 
         // Test finding main log files
-        let main_files = find_log_files(&log_dir, "freenet");
+        let main_files = find_log_files(&log_dir, "freenet", &mut LogProblems::default());
         let main_names: Vec<_> = main_files
             .iter()
             .filter_map(|p| p.file_name())
@@ -2343,7 +2901,7 @@ ws-api-port = 8080
         );
 
         // Test finding error log files
-        let error_files = find_log_files(&log_dir, "freenet.error");
+        let error_files = find_log_files(&log_dir, "freenet.error", &mut LogProblems::default());
         let error_names: Vec<_> = error_files
             .iter()
             .filter_map(|p| p.file_name())
@@ -2377,7 +2935,7 @@ stack backtrace:
    3: freenet::main";
         fs::write(&log_path, panic_content).unwrap();
 
-        let (content, original_size) = read_log_file(&log_path);
+        let (content, original_size) = read_log_file(&log_path, &mut LogProblems::default());
 
         assert!(
             content.is_some(),
@@ -2549,7 +3107,7 @@ stack backtrace:
                 .set_modified(now - age)
                 .unwrap();
         }
-        let tail = read_wrapper_log_tail(&dir, 64).unwrap();
+        let tail = read_wrapper_log_tail(&dir, 64, &mut LogProblems::default()).unwrap();
         assert!(tail.len() <= 64, "{}", tail.len());
         assert!(tail.lines().all(|line| line == "newest"), "{tail}");
         // The report carries at most this much of it.
@@ -2563,23 +3121,30 @@ stack backtrace:
     fn the_report_carries_the_end_of_the_wrapper_log() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
-        assert_eq!(read_wrapper_log_tail(&dir, 64), None);
+        assert_eq!(
+            read_wrapper_log_tail(&dir, 64, &mut LogProblems::default()),
+            None
+        );
         fs::write(dir.join("freenet.2026-10-15.log"), "node line\n").unwrap();
-        assert_eq!(read_wrapper_log_tail(&dir, 64), None, "not a wrapper log");
+        assert_eq!(
+            read_wrapper_log_tail(&dir, 64, &mut LogProblems::default()),
+            None,
+            "not a wrapper log"
+        );
         let mut log = String::new();
         for i in 0..20 {
             log.push_str(&format!("12:00:{i:02}: line {i}\n"));
         }
         log.push_str("Freenet update to 0.2.141 failed: connection reset\n");
         fs::write(dir.join("freenet-wrapper.2026-10-15.log"), &log).unwrap();
-        let tail = read_wrapper_log_tail(&dir, 80).unwrap();
+        let tail = read_wrapper_log_tail(&dir, 80, &mut LogProblems::default()).unwrap();
         assert!(tail.ends_with("connection reset\n"), "{tail}");
         assert!(tail.len() <= 80);
         assert!(
             tail.starts_with("12:") || tail.starts_with("Freenet"),
             "starts at a line: {tail}"
         );
-        let whole = read_wrapper_log_tail(&dir, 64 * 1024).unwrap();
+        let whole = read_wrapper_log_tail(&dir, 64 * 1024, &mut LogProblems::default()).unwrap();
         assert_eq!(whole, log);
         let report = ReportCommand {
             local: None,
@@ -2809,7 +3374,9 @@ stack backtrace:
         assert_eq!(collect.matches("collect_config(").count(), 1, "{collect}");
         assert!(collect.contains("config:raw_config,"), "{collect}");
         assert!(
-            collect.ends_with("sanitize_report(&mutreport,&home_spellings());Ok(report)"),
+            collect.ends_with(
+                "sanitize_report(&mutreport,&home_spellings(),&login_names());Ok(report)"
+            ),
             "{collect}"
         );
         assert_eq!(collect.matches("Ok(").count(), 2, "{collect}");
@@ -2894,7 +3461,7 @@ stack backtrace:
     async fn the_uploaded_payload_carries_no_secret_or_home_path() {
         use std::io::Read;
         let mut report = report_with_secrets();
-        sanitize_report(&mut report, &[HOME.to_string()]);
+        sanitize_report(&mut report, &[HOME.to_string()], &[]);
         let (url, body) = capturing_server().await;
         let command = ReportCommand {
             local: None,
@@ -2944,6 +3511,11 @@ stack backtrace:
         );
     }
 
+    /// [`scrub_paths_with`] with this user's names taken from `homes`.
+    fn scrub_paths(text: &str, homes: &[String]) -> String {
+        scrub_paths_with(text, homes, &own_names(homes, &[]))
+    }
+
     fn homes(home: &str) -> Vec<String> {
         vec![home.to_string()]
     }
@@ -2985,7 +3557,7 @@ stack backtrace:
         // No home: the config is still redacted, and the summary does not
         // promise a ~ rewrite.
         let mut report = report_with_secrets();
-        sanitize_report(&mut report, &[]);
+        sanitize_report(&mut report, &[], &[]);
         assert!(!report.config.unwrap().contains("198.51.100.77"));
         assert!(!report.home_rewritten);
     }
@@ -3004,7 +3576,7 @@ stack backtrace:
         );
     }
 
-    /// Any account's name under /home, /Users or C:\Users is removed, also
+    /// Any account's name under a user directory ([`USER_DIRS`]) is removed, also
     /// when the node runs as someone other than the user sending the report,
     /// and whatever home this process thinks it has.
     #[test]
@@ -3179,14 +3751,230 @@ stack backtrace:
     }
 
     /// Under `/home/` a shared profile's name is an ordinary account name.
+    /// Since #6811 the exemption is per system: `Public` under macOS
+    /// `/Users` and `Shared` under `C:\Users` are accounts too.
     #[test]
     fn shared_profile_names_are_scrubbed_under_home() {
         assert_eq!(
             scrub_paths("a /home/public/x b /home/shared/y c /home/default", &[]),
             "a /home/<user>/x b /home/<user>/y c /home/<user>"
         );
-        let kept = "a /Users/Public/x b C:\\Users\\Public\\y c C:\\\\Users\\\\Shared\\\\z";
+        let kept = "a /Users/Shared/x b C:\\Users\\Public\\y c C:\\\\Users\\\\Default\\\\z";
         assert_eq!(scrub_paths(kept, &[]), kept);
+        assert_eq!(
+            scrub_paths("a /Users/Public/x c C:\\\\Users\\\\Shared\\\\z", &[]),
+            "a /Users/<user>/x c C:\\\\Users\\\\<user>\\\\z"
+        );
+    }
+
+    /// #6811: user names in path forms the first scrub missed. Each row is
+    /// (input, expected); no home is passed, so only the generic rules act.
+    #[test]
+    fn user_names_in_every_known_path_form_are_removed() {
+        let cases: &[(&str, &str)] = &[
+            // `/Users/` behind another path root.
+            ("a /mnt/c/Users/bob/x", "a /mnt/c/Users/<user>/x"),
+            ("a /mnt/D/users/Bob Smith/x", "a /mnt/D/users/<user>/x"),
+            ("a file:///Users/bob/x", "a file:///Users/<user>/x"),
+            ("a FILE:///users/bob", "a FILE:///users/<user>"),
+            ("a file:///C:/Users/bob/x", "a file:///C:/Users/<user>/x"),
+            (
+                "a /System/Volumes/Data/Users/bob/x",
+                "a /System/Volumes/Data/Users/<user>/x",
+            ),
+            (
+                "a /Volumes/Macintosh HD/Users/bob/x",
+                "a /Volumes/Macintosh HD/Users/<user>/x",
+            ),
+            (r"a C:/Users/bob/x", r"a C:/Users/<user>/x"),
+            // Removable media.
+            ("a /media/bob/usb/x", "a /media/<user>/usb/x"),
+            ("a /run/media/bob/usb/x", "a /run/media/<user>/usb/x"),
+            ("a '/media/bob'", "a '/media/<user>'"),
+            // Pre-Vista profiles, and their 8.3 short name.
+            (
+                r"a C:\Documents and Settings\Bob Smith\x",
+                r"a C:\Documents and Settings\<user>\x",
+            ),
+            (
+                r#"a "C:\\Documents and Settings\\bob\\x""#,
+                r#"a "C:\\Documents and Settings\\<user>\\x""#,
+            ),
+            (r"a C:\DOCUME~1\bob\x", r"a C:\DOCUME~1\<user>\x"),
+            // 8.3 short profile names under Users.
+            (r"a C:\Users\BOBSMI~1\x", r"a C:\Users\<user>\x"),
+            // JSON with escaped slashes.
+            (r#"{"d":"\/home\/bob\/x"}"#, r#"{"d":"\/home\/<user>\/x"}"#),
+            (
+                r#"{"d":"\/Users\/bob\/x"}"#,
+                r#"{"d":"\/Users\/<user>\/x"}"#,
+            ),
+            (
+                r#"{"d":"\/media\/bob\/x"}"#,
+                r#"{"d":"\/media\/<user>\/x"}"#,
+            ),
+            // Percent-encoded.
+            (
+                "a file://%2Fhome%2Fbob%2Fx",
+                "a file://%2Fhome%2F<user>%2Fx",
+            ),
+            (
+                "a ?p=%2FUsers%2FBob%20Smith%2Fx",
+                "a ?p=%2FUsers%2F<user>%2Fx",
+            ),
+            (
+                "a ?p=C%3A%5CUsers%5Cbob%5Cx",
+                "a ?p=C%3A%5CUsers%5C<user>%5Cx",
+            ),
+            ("a ?p=%2fhome%2fbob&q=1", "a ?p=%2fhome%2f<user>&q=1"),
+            ("a file:///Users/Bob%20Smith/x", "a file:///Users/<user>/x"),
+            // Another account's home spelled with a tilde.
+            ("a ~bob/x '~bob/y'", "a ~<user>/x '~<user>/y'"),
+            ("a ~jöhn/x", "a ~<user>/x"),
+            // MSYS, Cygwin and WSL UNC spellings.
+            ("a /c/Users/bob/x", "a /c/Users/<user>/x"),
+            ("a /cygdrive/c/Users/bob/x", "a /cygdrive/c/Users/<user>/x"),
+            (
+                r"a \\wsl.localhost\Ubuntu\home\bob\x",
+                r"a \\wsl.localhost\Ubuntu\home\<user>\x",
+            ),
+            (
+                r#"{"d":"C:\/Documents and Settings\/bob\/x"}"#,
+                r#"{"d":"C:\/Documents and Settings\/<user>\/x"}"#,
+            ),
+            // At the very end of the text.
+            ("a /media/bob", "a /media/<user>"),
+            ("a %2Fhome%2Fbob", "a %2Fhome%2F<user>"),
+            // Case variants.
+            (
+                "a /HOME/bob/x /USERS/bob/y",
+                "a /HOME/<user>/x /USERS/<user>/y",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(&scrub_paths(input, &[]), expected, "input: {input}");
+            assert_eq!(
+                &scrub_paths(expected, &[]),
+                expected,
+                "not idempotent: {input}"
+            );
+        }
+    }
+
+    /// The new rules leave paths and text that carry no user name alone.
+    #[test]
+    fn paths_without_a_user_name_are_kept() {
+        let kept = [
+            "https://example.com/users/bob",
+            "https://example.com/media/bob.png",
+            "/data/users/bob",
+            "/srv/media/bob",
+            "took ~5/10 s, ~/x stays",
+            "BOBSMI~1 alone",
+            "x%2Fhomeless a%2Fhome%2F&q=1 a %2Fhome%2F",
+            "a /media/ b /home/",
+            "https://h.example/api/run/media/x.png",
+            "https://h.example/a/volumes/v/Users/bob",
+            r"C:\proj\home\src\x",
+            "C:\\Program Files\\x",
+        ];
+        for text in kept {
+            assert_eq!(scrub_paths(text, &[]), text);
+        }
+    }
+
+    /// Shared profiles are exempt only where the operating system owns that
+    /// name: Public, Default, Default User and All Users under `C:\Users`,
+    /// Shared under macOS `/Users`. Elsewhere the same name can be a real
+    /// account, so it is removed.
+    #[test]
+    fn shared_profile_names_are_kept_only_where_the_system_owns_them() {
+        let kept = r"C:\Users\Public\x C:/Users/Default/x c:\users\All Users\x /Users/Shared/x C:\Documents and Settings\All Users\x";
+        assert_eq!(scrub_paths(kept, &[]), kept);
+        assert_eq!(
+            scrub_paths(
+                r"a /Users/Public/x b /Users/default/y c C:\Users\Shared\z",
+                &[]
+            ),
+            r"a /Users/<user>/x b /Users/<user>/y c C:\Users\<user>\z"
+        );
+    }
+
+    /// This user's own name is removed where it appears outside a path, as
+    /// a whole word, case-insensitively. Generic names are left alone, so a
+    /// service account called `freenet` does not blank every log line.
+    #[test]
+    fn this_users_name_is_removed_outside_paths() {
+        assert_eq!(
+            scrub_paths(
+                "alice running as alice, user=Alice CORP\\alice alicex xalice alice",
+                &homes("/home/alice")
+            ),
+            "<user> running as <user>, user=<user> CORP\\<user> alicex xalice <user>"
+        );
+        // Part of a longer identifier or a key: not the name on its own.
+        let kept = "alice_1 alice-laptop max-connections max=10 freenet-max crate::max max::Config";
+        assert_eq!(scrub_paths(kept, &homes("/home/max")), kept);
+        assert_eq!(scrub_paths("a max b", &homes("/home/max")), "a <user> b");
+        assert_eq!(
+            scrub_paths("user:max max:x:1000:1000", &homes("/home/max")),
+            "user:<user> <user>:x:1000:1000"
+        );
+        // Login names go through the same filters as home-derived ones.
+        assert_eq!(
+            own_names(&[], &["root".into(), "ab".into(), "Bob".into()]),
+            vec!["bob".to_string()]
+        );
+        assert_eq!(
+            scrub_paths(r"owner JSmith ok", &homes(r"C:\Users\JSmith")),
+            "owner <user> ok"
+        );
+        for generic in ["/var/lib/freenet", "/root", "/home/ubuntu", "/home/ab"] {
+            let text = "freenet root ubuntu ab";
+            assert_eq!(scrub_paths(text, &homes(generic)), text, "{generic}");
+        }
+        // A home that is not under a user directory names no one.
+        for home in ["/tmp", "/var/empty", "/srv/config"] {
+            let text = "queue empty, tmp and config";
+            assert_eq!(scrub_paths(text, &homes(home)), text, "{home}");
+        }
+    }
+
+    /// The login name counts even when the profile folder differs from it
+    /// (`bob.CORP`, a Microsoft account's `bobsm`), and the redacted config
+    /// is left alone by the own-name pass, whose only effect there would be
+    /// on keys.
+    #[test]
+    fn the_login_name_is_removed_and_the_config_keys_are_kept() {
+        let mut report = sample_report();
+        report.logs.main_log = Some("started by bob from C:\\Users\\bob.CORP\\x".into());
+        report.config = Some("max-number-of-connections = 200\n".into());
+        sanitize_report(
+            &mut report,
+            &[r"C:\Users\bob.CORP".to_string()],
+            &["bob".to_string(), "max".to_string()],
+        );
+        assert_eq!(
+            report.logs.main_log.as_deref(),
+            Some("started by <user> from ~\\x")
+        );
+        assert_eq!(
+            report.config.as_deref(),
+            Some("max-number-of-connections = 200\n")
+        );
+    }
+
+    /// The scrub stays linear on a large log full of matches it must look
+    /// at and reject (URL `/media/` segments) or rewrite. Before the
+    /// lookbehind was bounded this ran for minutes; a hang fails it.
+    #[test]
+    fn scrubbing_a_large_log_full_of_near_misses_stays_fast() {
+        let line = "GET https://h.example/web/k/media/x.png %2Fhome%2Fbob /Users/bob/y\n";
+        let text = line.repeat(60_000);
+        let out = scrub_paths(&text, &[]);
+        assert_eq!(out.lines().count(), 60_000);
+        assert!(!out.contains("bob"));
+        assert!(out.contains("/media/x.png"));
     }
 
     /// A `/home` home still ends at sentence punctuation and spaces.
@@ -3476,6 +4264,7 @@ stack backtrace:
                 main_log_original_size_bytes: 0,
                 error_log_original_size_bytes: 0,
                 wrapper_log: None,
+                logs_error: None,
             },
             config: None,
             network_status: None,
@@ -3525,12 +4314,230 @@ stack backtrace:
 2020-01-01T00:00:01.000000Z  INFO freenet: Old log entry 2";
         fs::write(&log_path, old_content).unwrap();
 
-        let (content, original_size) = read_log_file(&log_path);
+        let (content, original_size) = read_log_file(&log_path, &mut LogProblems::default());
 
         assert!(
             content.is_none(),
             "Old timestamped entries should be filtered out"
         );
         assert_eq!(original_size, old_content.len() as u64);
+    }
+
+    // #5234: log collection must say why it has nothing (or not everything)
+    // instead of reporting a bare `0 bytes`. These read the serialized report
+    // and the printed summary, which is what a support reader sees.
+
+    /// Collects the logs in `dir` and returns them with `logs.logs_error`.
+    fn collect_from(dir: &Path) -> (LogContents, Option<String>) {
+        let command = ReportCommand {
+            local: None,
+            message: None,
+            no_message: true,
+            server: String::new(),
+            yes: false,
+        };
+        let logs = command.collect_logs(Some(dir.to_path_buf())).unwrap();
+        let error = serde_json::to_value(&logs).unwrap()["logs_error"]
+            .as_str()
+            .map(str::to_string);
+        (logs, error)
+    }
+
+    fn summary_of(logs: LogContents) -> String {
+        let mut report = sample_report();
+        report.logs = logs;
+        summary_lines(&report).join("\n")
+    }
+
+    /// `error` is in the report and on the summary's logs line.
+    fn assert_reported(logs: LogContents, error: Option<String>, expected: &[&str]) {
+        let error = error.expect("the report must say why");
+        let summary = summary_of(logs);
+        let line = summary
+            .lines()
+            .find(|line| line.starts_with("  - Logs: "))
+            .expect("logs line");
+        for part in expected {
+            assert!(error.contains(part), "{part:?} not in {error:?}");
+            assert!(line.contains(part), "{part:?} not in {line:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_log_directory_is_reported_as_such() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("no-such-dir");
+        let (logs, error) = collect_from(&dir);
+        assert_reported(logs, error, &["cannot list log directory", "no-such-dir"]);
+    }
+
+    #[test]
+    fn a_log_directory_that_cannot_be_listed_is_reported_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let not_a_dir = tmp.path().join("plain-file");
+        fs::write(&not_a_dir, "x").unwrap();
+        let (logs, error) = collect_from(&not_a_dir);
+        // Main, error and wrapper logs all list the same directory.
+        let listed = error.as_deref().unwrap_or_default();
+        assert_eq!(
+            listed.matches("cannot list log directory").count(),
+            1,
+            "{listed}"
+        );
+        assert!(!listed.contains("no log files found"), "{listed}");
+        assert!(!listed.contains("cannot stat"), "{listed}");
+        assert_reported(logs, error, &["cannot list log directory", "plain-file"]);
+    }
+
+    #[test]
+    fn a_directory_without_log_files_is_reported_as_such() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("unrelated.txt"), "x").unwrap();
+        let (logs, error) = collect_from(tmp.path());
+        assert_reported(logs, error, &["no log files found in"]);
+    }
+
+    #[test]
+    fn empty_log_files_are_reported_as_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("freenet.log"), "").unwrap();
+        fs::write(tmp.path().join("freenet.error.2026-10-15.log"), "").unwrap();
+        let (logs, error) = collect_from(tmp.path());
+        assert_reported(logs, error, &["log files are empty in"]);
+    }
+
+    /// The summary is what the upload is confirmed on, so it keeps saying what
+    /// logs contain while the wrapper log is still being sent.
+    #[test]
+    fn a_wrapper_log_alone_keeps_the_note_on_what_logs_contain() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("freenet-wrapper.2026-10-15.log"), "x\n").unwrap();
+        let (logs, error) = collect_from(tmp.path());
+        assert!(logs.wrapper_log.is_some() && error.is_some());
+        let summary = summary_of(logs);
+        assert!(
+            summary.contains("they include peer IP addresses")
+                && summary.contains("incomplete: no log files found"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn readable_logs_carry_no_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Old entries only: the time window leaves nothing, which the summary
+        // already explains with the size on disk, so it is not an error.
+        fs::write(
+            tmp.path().join("freenet.log"),
+            "2020-01-01T00:00:00.000000Z  INFO freenet: old\n",
+        )
+        .unwrap();
+        let (logs, error) = collect_from(tmp.path());
+        assert_eq!(error, None);
+        let json = serde_json::to_string(&logs).unwrap();
+        assert!(!json.contains("logs_error"), "{json}");
+        assert!(summary_of(logs).contains("on disk"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_file_that_cannot_be_examined_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A symlink to itself: listed, but `stat` fails. The undated file is
+        // looked up by name, the dated one is found by listing.
+        for name in ["freenet.log", "freenet.2026-10-15.log"] {
+            let dir = tmp.path().join(name.replace('.', "-"));
+            fs::create_dir(&dir).unwrap();
+            std::os::unix::fs::symlink(name, dir.join(name)).unwrap();
+            let (logs, error) = collect_from(&dir);
+            assert_reported(logs, error, &["cannot stat", name]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_file_that_cannot_be_opened_is_reported_beside_the_readable_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("freenet.log"), "readable line\n").unwrap();
+        for name in ["freenet.error.log", "freenet-wrapper.2026-10-15.log"] {
+            let locked = tmp.path().join(name);
+            fs::write(&locked, "secret line\n").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&locked).is_ok() {
+                return; // Running as root: permissions do not apply.
+            }
+        }
+        let (logs, error) = collect_from(tmp.path());
+        assert_eq!(logs.main_log.as_deref(), Some("readable line"));
+        let summary = summary_of(collect_from(tmp.path()).0);
+        assert!(
+            summary.contains("they include peer IP addresses") && summary.contains("incomplete: "),
+            "{summary}"
+        );
+        assert_reported(
+            logs,
+            error,
+            &[
+                "cannot open",
+                "freenet.error.log",
+                "freenet-wrapper.2026-10-15.log",
+                "Permission denied",
+            ],
+        );
+    }
+
+    /// A directory named like a log opens but cannot be read, and every read
+    /// fails again, so skipping the failed line would never finish.
+    #[test]
+    fn a_log_file_that_cannot_be_read_is_reported_and_does_not_hang() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("freenet.log")).unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sent.send(collect_from(&dir)).ok());
+        let (logs, error) = received
+            .recv_timeout(StdDuration::from_secs(30))
+            .expect("log collection did not finish");
+        assert_reported(logs, error, &["cannot ", "freenet.log"]);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped_without_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("freenet.log"), b"before\n\xff\xfe\nafter\n").unwrap();
+        let (logs, error) = collect_from(tmp.path());
+        assert_eq!(logs.main_log.as_deref(), Some("before\nafter"));
+        assert_eq!(error, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn many_failing_log_files_are_summarised() {
+        let tmp = tempfile::tempdir().unwrap();
+        for day in 10..20 {
+            let name = format!("freenet.2026-10-{day}.log");
+            std::os::unix::fs::symlink(&name, tmp.path().join(&name)).unwrap();
+        }
+        let (_, error) = collect_from(tmp.path());
+        let error = error.expect("the report must say why");
+        assert_eq!(error.matches("cannot stat").count(), 3, "{error}");
+        assert!(error.ends_with("; and 7 more"), "{error}");
+    }
+
+    #[test]
+    fn the_log_error_is_sanitized_like_the_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("sentinel-home");
+        let mut report = sample_report();
+        report.logs = collect_from(&home.join("state")).0;
+        let home = home.to_str().unwrap().to_string();
+        sanitize_report(&mut report, &[home], &[]);
+        let json = serde_json::to_value(&report).unwrap();
+        let error = json["logs"]["logs_error"]
+            .as_str()
+            .expect("the report must say why");
+        assert!(error.contains('~'), "{error}");
+        assert!(!error.contains("sentinel-home"), "{error}");
     }
 }

@@ -48,6 +48,7 @@ Driver entry points:
                               start_sub_op_get, start_targeted_sub_op_get
   put/op_ctx_task.rs        → start_client_put, start_relay_put,
                               start_relay_put_streaming
+  put/delegate_put.rs       → start_delegate_put
   update/op_ctx_task.rs     → start_client_update,
                               start_relay_request_update,
                               start_relay_broadcast_to,
@@ -63,7 +64,9 @@ All five relay drivers share the per-node dedup gate pattern
 `Relay*InflightGuard` RAII. CONNECT relay's admission RAII guard is
 scoped to the initial-actions block (NOT held across the recv loop)
 to avoid admission slot starvation under load. UPDATE is
-fire-and-forget end-to-end; the others share `op_ctx.rs::drive_retry_loop`.
+fire-and-forget end-to-end (except that a client UPDATE on a node missing
+the contract waits for the originator auto-fetch and re-applies, #5809);
+the others share `op_ctx.rs::drive_retry_loop`.
 
 `Unsubscribe` routes to `subscribe::handle_unsubscribe_inbound` (free
 function). `ForwardingAck` is a no-op telemetry hook.

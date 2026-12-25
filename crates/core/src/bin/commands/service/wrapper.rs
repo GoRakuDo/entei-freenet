@@ -3,7 +3,7 @@ use freenet::simulation::{RealTime, TimeSource};
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
-use super::cli_symlinks::macos_ensure_cli_symlinks;
+use super::cli_symlinks::{launch_evidence, macos_ensure_cli_symlinks};
 #[cfg(target_os = "macos")]
 use super::launch_at_login::macos_launch_at_login_startup;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -28,6 +28,118 @@ use super::{
 use super::{
     dashboard_port_is_listening, first_run_marker_path, is_first_run_at, mark_first_run_complete_at,
 };
+
+/// Set by the Unix SIGTERM/SIGINT handler when the wrapper process itself is
+/// asked to stop (#5228). Distinguished from an unexpected child-only exit 0.
+pub(super) static WRAPPER_SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Grace period after forwarding SIGTERM to the child before escalating to
+/// SIGKILL (#5228). Shorter than launchd's documented 20s default
+/// `ExitTimeOut`, so the wrapper finishes the stop itself instead of being
+/// SIGKILLed with the node still running. A node still draining client
+/// operations by then (its own limit is 30s by default) is cut short.
+#[cfg(unix)]
+pub(super) const WRAPPER_CHILD_STOP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(12);
+
+/// Returns true once the wrapper process itself has received a shutdown signal.
+pub(super) fn wrapper_shutdown_requested() -> bool {
+    WRAPPER_SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(unix)]
+extern "C" fn handle_wrapper_shutdown_signal(_sig: libc::c_int) {
+    WRAPPER_SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Install async-signal-safe SIGTERM/SIGINT handlers so the wrapper process
+/// distinguishes its own shutdown from an unexpected child-only exit 0 and
+/// cleanly stops its child before exiting (#5228).
+#[cfg(unix)]
+pub(super) fn install_wrapper_signal_handlers() {
+    // SAFETY: `handle_wrapper_shutdown_signal` only performs a lock-free
+    // atomic store (async-signal-safe). Zeroing `libc::sigaction`, clearing
+    // `sa_mask`, and setting `SA_RESTART` is standard POSIX signal setup.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_wrapper_shutdown_signal as *const () as libc::sighandler_t;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+fn install_wrapper_signal_handlers() {}
+
+#[cfg(unix)]
+pub(super) fn stop_child_gracefully(child: &mut std::process::Child, log_dir: &Path) {
+    stop_child_gracefully_with_timeout(child, log_dir, WRAPPER_CHILD_STOP_TIMEOUT);
+}
+
+#[cfg(not(unix))]
+fn stop_child_gracefully(child: &mut std::process::Child, _log_dir: &Path) {
+    child.kill().ok();
+    child.wait().ok();
+}
+
+/// Forward SIGTERM to `child`, wait up to `timeout` for it to exit cleanly,
+/// and escalate to SIGKILL if it is still running (#5228).
+#[cfg(unix)]
+pub(super) fn stop_child_gracefully_with_timeout(
+    child: &mut std::process::Child,
+    log_dir: &Path,
+    timeout: std::time::Duration,
+) {
+    // If the child has already exited, reap it without signaling a potentially
+    // recycled PID.
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+
+    let pid = child.id();
+    if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
+        if raw_pid > 0 {
+            // SAFETY: `child` has not been reaped yet (`try_wait` returned
+            // `Ok(None)`), so `raw_pid` still refers to our direct child and
+            // cannot have been recycled by the OS.
+            unsafe {
+                libc::kill(raw_pid, libc::SIGTERM);
+            }
+        }
+    }
+
+    let clock = RealTime::new();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                let remaining = timeout.saturating_sub(clock.now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+            }
+            Err(_) => break,
+        }
+    }
+
+    let timeout_desc = if timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{:.2}s", timeout.as_secs_f64())
+    };
+    log_wrapper_event(
+        log_dir,
+        &format!(
+            "Child pid={pid} did not exit within {timeout_desc} after SIGTERM; sending SIGKILL"
+        ),
+    );
+    child.kill().ok();
+    child.wait().ok();
+}
 
 /// Spawn a short-lived thread that waits for the dashboard HTTP server to
 /// come up, then opens it in the browser and writes the first-run marker.
@@ -98,13 +210,13 @@ pub(super) const WRAPPER_STUCK_NOTIFY_THRESHOLD: u32 = 3;
 pub(super) const STUCK_STATUS_FILE_NAME: &str = "wrapper-stuck-status.json";
 
 /// File name (under the log directory) where the wrapper persists a
-/// *cross-process* identical-failure streak (#4382). The dominant #3967
-/// manifestation — a stale orphan answering on the dashboard port — makes the
-/// child exit 43 (`WRAPPER_EXIT_ALREADY_RUNNING`); the wrapper then exits and
-/// (on macOS) launchd relaunches `service run-wrapper` fresh, resetting the
-/// in-memory streak to 0 every cycle. Without disk persistence the in-process
-/// `WRAPPER_STUCK_NOTIFY_THRESHOLD` is never reached across relaunches and the
-/// signal never fires. This file lets consecutive exit-43 relaunches accumulate.
+/// *cross-process* identical-failure streak (#4382). On Unix, exit 43
+/// (`WRAPPER_EXIT_ALREADY_RUNNING`) now attempts a bounded in-process orphan
+/// reap first (#5577), so in-process retries accumulate via the in-memory
+/// streak. When exit 43 still terminates the wrapper process (`WrapperAction::Exit`,
+/// e.g. on Windows or when a non-orphan holder is running and launchd relaunches
+/// `service run-wrapper` fresh), disk persistence lets consecutive exit-43
+/// relaunches accumulate across wrapper lifetimes.
 pub(super) const STUCK_STREAK_FILE_NAME: &str = "wrapper-stuck-streak.json";
 
 /// TTL for the persisted cross-process streak file (#4382). If the last update
@@ -134,6 +246,10 @@ pub(super) struct WrapperState {
     pub(super) backoff_secs: u64,
     pub(super) consecutive_failures: u32,
     pub(super) port_conflict_kills: u32,
+    /// Separate bounded counter for exit-43 orphan reap attempts (#5577) so
+    /// generic port-conflict retries cannot cause exit 43 to skip reaping or
+    /// alter Windows exit-43 defer behavior.
+    pub(super) exit_43_reap_attempts: u32,
     /// Signature of the most recent failure, used to count *identical*
     /// repeats (#4382). `None` before the first failure or after a success
     /// resets the streak.
@@ -165,6 +281,7 @@ impl WrapperState {
             backoff_secs: WRAPPER_INITIAL_BACKOFF_SECS,
             consecutive_failures: 0,
             port_conflict_kills: 0,
+            exit_43_reap_attempts: 0,
             last_failure_signature: None,
             identical_failure_streak: 0,
             stuck_notified: false,
@@ -221,16 +338,18 @@ pub(super) enum WrapperAction {
     Exit,
     /// Kill stale processes and retry immediately.
     KillAndRetry,
+    /// An orphaned node was already reaped on exit 43; wait briefly and relaunch (#5577).
+    RetryAfterOrphanReap,
     /// Wait (with jitter) then relaunch.
     BackoffAndRelaunch { secs: u64 },
 }
 
 /// When the child that just exited ran long enough to have been healthy, clear
 /// the failure count toward `WRAPPER_MAX_CONSECUTIVE_FAILURES` (as the macOS
-/// launchd script does) and the backoff. Without it the count only reset on a
-/// successful update, so a node that runs for days and fails one update a day
-/// (a #3934 lockout retry, or an AV-locked binary) walked to the limit and the
-/// wrapper gave up for good.
+/// launchd script does), partial `port_conflict_kills`, and the backoff.
+/// Without it the count only reset on a successful update, so a node that runs
+/// for days and fails one update a day (a #3934 lockout retry, or an AV-locked
+/// binary) walked to the limit and the wrapper gave up for good.
 ///
 /// The identical-failure streak is deliberately LEFT ALONE: the same failure
 /// after every healthy run (a version that dies after ten minutes, the same
@@ -244,6 +363,8 @@ pub(super) enum WrapperAction {
 pub(super) fn note_child_runtime(state: &mut WrapperState, runtime_secs: u64) {
     if runtime_secs >= WRAPPER_MIN_HEALTHY_RUNTIME_SECS {
         state.consecutive_failures = 0;
+        state.port_conflict_kills = 0;
+        state.exit_43_reap_attempts = 0;
         state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
     }
 }
@@ -265,24 +386,66 @@ pub(super) fn crash_update_due(consecutive_failures: u32) -> bool {
         && (consecutive_failures / CRASH_UPDATE_FIRST_AT).is_power_of_two()
 }
 
+/// What [`update_command`] puts in [`POST_STOP_EXIT_CODE_ENV_VAR`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PostStopEnv {
+    /// Unset: manual / tray "Check for Updates" runs, which are not
+    /// supervisor restarts (so `post_stop_status_present()` is false and
+    /// `--disable-auto-update` / the supervised byte budget do not apply,
+    /// and `post_stop_status_from_env()` is `None` so rollback is untouched).
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    Unset,
+    /// Set to `""` (empty string): a supervised periodic check during an
+    /// "already in use" port-conflict loop (#6877; same precedent as
+    /// `runit.rs` #6889 and `scripts/install.sh`). `post_stop_status_present()`
+    /// is true (preserving `--disable-auto-update` #6664 and the supervised
+    /// download budget #5799), while `post_stop_status_from_env()` is `None`
+    /// (skipping `handle_post_stop`, so probation/rollback is never charged
+    /// and the `PortInUse` early-return does not skip the release check).
+    SupervisedNoCrash,
+    /// Set to the child's exit code: post-stop auto-update (exit 42),
+    /// probation exit 46, probation crash, or ordinary crash-loop update.
+    ExitCode(i32),
+}
+
 /// Whether the backoff after this exit runs a crash-loop update attempt
-/// ([`crash_update_due`]). Never after an exit 42 or a probation crash, which
-/// already ran an update for this exit. Never after a port conflict: the
-/// attempt forwards the exit code so `freenet update` keeps the supervised
-/// download budget, and during probation that code would count as a crash, so
-/// a port held by a stale process after an update (#3967) could roll back and
-/// pin a good release.
+/// ([`crash_update_due`]), and what [`PostStopEnv`] it passes to
+/// `freenet update`.
+///
+/// Never after exit 0, exit 43 (already running), exit 42 (already ran its
+/// update), exit 47 (a non-Freenet holder on the client API port, which an
+/// update cannot dislodge), or a probation crash (already ran its rollback
+/// check).
+///
+/// On an "already in use" port-conflict loop (`is_port_conflict`, #6877),
+/// runs on the same bounded 3, 6, 12, 24, 48 schedule with
+/// [`PostStopEnv::SupervisedNoCrash`] (`FREENET_POST_STOP_EXIT_CODE=""`),
+/// keeping the supervised opt-out and download budget without counting a
+/// probation crash (#3967, #4073). On an ordinary crash, forwards
+/// [`PostStopEnv::ExitCode`].
 pub(super) fn crash_update_wanted(
     exit_code: i32,
     is_port_conflict: bool,
     probation_crash: bool,
     consecutive_failures: u32,
-) -> bool {
-    exit_code != WRAPPER_EXIT_UPDATE_NEEDED
-        && exit_code != WRAPPER_EXIT_PORT_IN_USE
-        && !is_port_conflict
-        && !probation_crash
-        && crash_update_due(consecutive_failures)
+) -> Option<PostStopEnv> {
+    if exit_code == 0
+        || exit_code == WRAPPER_EXIT_ALREADY_RUNNING
+        || exit_code == WRAPPER_EXIT_UPDATE_NEEDED
+        || exit_code == WRAPPER_EXIT_PORT_IN_USE
+        || probation_crash
+        || !crash_update_due(consecutive_failures)
+    {
+        return None;
+    }
+    if is_port_conflict {
+        Some(PostStopEnv::SupervisedNoCrash)
+    } else {
+        Some(PostStopEnv::ExitCode(exit_code))
+    }
 }
 
 /// The longest a crash-loop update attempt may hold the relaunch. Past it the
@@ -339,18 +502,20 @@ pub(super) fn crash_loop_update_next(
     }
 }
 
-/// One crash-loop update attempt ([`crash_update_due`]): claim the attempt
+/// One bounded loop update attempt ([`crash_update_due`]): claim the attempt
 /// as the node does (a locked-out node spends its daily retry here, even when
 /// no release is found, or skips if it is spent), run `freenet update` with
-/// the crash's exit code for at most [`CRASH_UPDATE_TIMEOUT`], and drive the
+/// `post_stop_env` (the crash's exit code on a crash loop, or
+/// [`PostStopEnv::SupervisedNoCrash`] on a port-conflict loop so probation is
+/// not charged, #6877) for at most [`CRASH_UPDATE_TIMEOUT`], and drive the
 /// failure counter as every other wrapper update path does. A failed, skipped
 /// or stopped attempt changes nothing else: the wrapper goes on with its
 /// backoff and relaunch. `updating` runs just before the update starts (the
 /// tray's "updating" status); a skipped attempt does not call it.
-fn crash_loop_update(
+pub(super) fn crash_loop_update(
     exe_path: &Path,
     log_dir: &Path,
-    exit_code: i32,
+    post_stop_env: PostStopEnv,
     failures: u32,
     updating: impl FnOnce(),
 ) -> BoundedUpdateRun {
@@ -368,7 +533,11 @@ fn crash_loop_update(
         log_dir,
         &format!("{failures} consecutive failures; checking for an update before relaunching..."),
     );
-    run_bounded_update(exe_path, log_dir, exit_code, "a crash loop", updating)
+    let after = match post_stop_env {
+        PostStopEnv::SupervisedNoCrash => "a port-conflict loop",
+        PostStopEnv::Unset | PostStopEnv::ExitCode(_) => "a crash loop",
+    };
+    run_bounded_update(exe_path, log_dir, post_stop_env, after, updating)
 }
 
 /// What a wrapper update run decided, and how long it took, which the caller
@@ -378,25 +547,26 @@ pub(super) struct BoundedUpdateRun {
     pub(super) took: std::time::Duration,
 }
 
-/// Run `freenet update` with the node's exit code forwarded, for at most
+/// Run `freenet update` with `post_stop_env`, for at most
 /// [`CRASH_UPDATE_TIMEOUT`], drive the failure counter as every other wrapper
 /// update path does, and say what the wrapper does next. Shared by the
-/// crash-loop attempt ([`crash_loop_update`]) and the exit-46 probation update
-/// ([`probation_update_after_task_end`]) so the two cannot drift. `after`
-/// names the path in the log ("a crash loop", "the update task ended").
+/// crash-loop / port-conflict attempt ([`crash_loop_update`]) and the exit-46
+/// probation update ([`probation_update_after_task_end`]) so the two cannot
+/// drift. `after` names the path in the log ("a crash loop", "the update task
+/// ended").
 ///
 /// `updating` runs first (the tray's "updating" status). The time the run
 /// took is returned for the caller to take off its backoff wait.
 fn run_bounded_update(
     exe_path: &Path,
     log_dir: &Path,
-    exit_code: i32,
+    post_stop_env: PostStopEnv,
     after: &str,
     updating: impl FnOnce(),
 ) -> BoundedUpdateRun {
     updating();
     let clock = RealTime::new();
-    let next = bounded_update_next(exe_path, log_dir, exit_code, after);
+    let next = bounded_update_next(exe_path, log_dir, post_stop_env, after);
     BoundedUpdateRun {
         next,
         took: clock.now(),
@@ -410,17 +580,22 @@ fn run_bounded_update(
 fn bounded_update_next(
     exe_path: &Path,
     log_dir: &Path,
-    exit_code: i32,
+    post_stop_env: PostStopEnv,
     after: &str,
 ) -> CrashLoopUpdateNext {
     let result = match spawn_update_command_bounded(
         exe_path,
         log_dir,
-        Some(exit_code),
+        post_stop_env,
         CRASH_UPDATE_TIMEOUT,
     ) {
         BoundedUpdate::Finished(result) => result,
         BoundedUpdate::Stopped { replaced } => {
+            if wrapper_shutdown_requested() {
+                // The caller's next wait or respawn sees the flag and exits.
+                log_wrapper_event(log_dir, "Wrapper shutdown requested, stopped the update");
+                return CrashLoopUpdateNext::Relaunch;
+            }
             log_wrapper_event(
                 log_dir,
                 &format!(
@@ -519,25 +694,184 @@ fn probation_update_after_task_end(
     run_bounded_update(
         exe_path,
         log_dir,
-        exit_code,
+        PostStopEnv::ExitCode(exit_code),
         "the update task ended",
         updating,
     )
 }
 
-/// Pure function: given current state and exit info, determine the next action
-/// and update the state. Testable without spawning processes.
+/// Outcome of attempting a Unix orphan reap on exit 43 (#5577).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Only the Unix loop constructs the reap variants.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(super) enum Exit43ReapOutcome {
+    /// At least one orphaned node was signaled and reaped.
+    Reaped,
+    /// Completed normally and no eligible orphan existed (supervised or user-run holder).
+    NoOrphan,
+    /// macOS `launchctl list` failed/timed out while a candidate existed (spared safely).
+    GuardFailed,
+    /// Reap was interrupted by tray Quit; wrapper must exit cleanly.
+    Aborted,
+}
+
+/// Whether the Unix wrapper loop should attempt an orphan reap on exit 43
+/// (`WRAPPER_EXIT_ALREADY_RUNNING`) before deciding to exit or back off
+/// (#5577). Uses its own counter bounded by `WRAPPER_MAX_PORT_CONFLICT_KILLS`
+/// so a perpetually respawning or unkillable orphan cannot spin without
+/// backoff, while generic port-conflict kills never interfere with exit 43.
+pub(super) fn should_reap_orphan_on_exit_43(state: &WrapperState) -> bool {
+    state.exit_43_reap_attempts < WRAPPER_MAX_PORT_CONFLICT_KILLS
+}
+
+/// Pure state-machine transition for child exit 43 (`WRAPPER_EXIT_ALREADY_RUNNING`),
+/// mirroring the macOS launchd wrapper (#3967, #5577):
+/// - Records `FailureSignature { exit_code: 43, is_port_conflict: true }`.
+/// - `Exit43ReapOutcome::Reaped` (below budget): increments `exit_43_reap_attempts`,
+///   resets initial backoff when `consecutive_failures == 0`, and returns
+///   [`WrapperAction::RetryAfterOrphanReap`].
+/// - `Exit43ReapOutcome::GuardFailed`: spares candidates and backs off
+///   exponentially via [`WrapperAction::BackoffAndRelaunch`] (never exits 0 on
+///   a transient `launchctl` failure).
+/// - Budget exhausted (`exit_43_reap_attempts >= WRAPPER_MAX_PORT_CONFLICT_KILLS`):
+///   increments `consecutive_failures`, resets `exit_43_reap_attempts`, and backs
+///   off exponentially via [`WrapperAction::BackoffAndRelaunch`].
+/// - `Exit43ReapOutcome::NoOrphan` (below budget): defers cleanly via
+///   [`WrapperAction::Exit`].
+pub(super) fn next_wrapper_action_after_exit_43(
+    state: &mut WrapperState,
+    outcome: Exit43ReapOutcome,
+) -> WrapperAction {
+    state.stuck_just_crossed = false;
+    state.signature_changed = false;
+    let sig = FailureSignature {
+        exit_code: WRAPPER_EXIT_ALREADY_RUNNING,
+        is_port_conflict: true,
+    };
+    state.stuck_just_crossed = state.record_failure_signature(sig);
+
+    let budget_available = state.exit_43_reap_attempts < WRAPPER_MAX_PORT_CONFLICT_KILLS;
+    match (outcome, budget_available) {
+        (Exit43ReapOutcome::Reaped, true) => {
+            state.exit_43_reap_attempts += 1;
+            if state.consecutive_failures == 0 {
+                state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
+            }
+            WrapperAction::RetryAfterOrphanReap
+        }
+        (Exit43ReapOutcome::GuardFailed, _) => {
+            state.consecutive_failures += 1;
+            let secs = state.backoff_secs;
+            state.backoff_secs = (state.backoff_secs * 2).min(WRAPPER_MAX_BACKOFF_SECS);
+            WrapperAction::BackoffAndRelaunch { secs }
+        }
+        (
+            Exit43ReapOutcome::Reaped | Exit43ReapOutcome::NoOrphan | Exit43ReapOutcome::Aborted,
+            false,
+        ) => {
+            state.consecutive_failures += 1;
+            state.exit_43_reap_attempts = 0;
+            let secs = state.backoff_secs;
+            state.backoff_secs = (state.backoff_secs * 2).min(WRAPPER_MAX_BACKOFF_SECS);
+            WrapperAction::BackoffAndRelaunch { secs }
+        }
+        // `resolve_exit_43_action` returns early on `Aborted`; listed for exhaustiveness.
+        (Exit43ReapOutcome::NoOrphan | Exit43ReapOutcome::Aborted, true) => WrapperAction::Exit,
+    }
+}
+
+/// Orchestrate exit-43 handling in `run_wrapper_loop`: calls `reap` only when
+/// `should_reap_orphan_on_exit_43(state)` is true, returns `None` when the reap
+/// was aborted by tray Quit, and otherwise advances the exit-43 state machine
+/// (#5577). Extracted for direct regression testing of the loop wiring.
+pub(super) fn resolve_exit_43_action(
+    state: &mut WrapperState,
+    reap: impl FnOnce() -> Exit43ReapOutcome,
+) -> Option<WrapperAction> {
+    if should_reap_orphan_on_exit_43(state) {
+        let outcome = reap();
+        if outcome == Exit43ReapOutcome::Aborted {
+            return None;
+        }
+        Some(next_wrapper_action_after_exit_43(state, outcome))
+    } else {
+        Some(next_wrapper_action_after_exit_43(
+            state,
+            Exit43ReapOutcome::NoOrphan,
+        ))
+    }
+}
+
+/// Map a Unix [`super::purge::ReapSummary`] into an [`Exit43ReapOutcome`].
+#[cfg(unix)]
+pub(super) fn classify_exit_43_reap_summary(
+    summary: &super::purge::ReapSummary,
+) -> Exit43ReapOutcome {
+    if summary.aborted {
+        Exit43ReapOutcome::Aborted
+    } else if summary.signaled > 0 {
+        Exit43ReapOutcome::Reaped
+    } else if summary.launchd_query_failed {
+        Exit43ReapOutcome::GuardFailed
+    } else {
+        Exit43ReapOutcome::NoOrphan
+    }
+}
+
+/// Whether the wrapper loop should persist a cross-process stuck-streak entry
+/// on disk (#4382, #5577). Only runs when exit 43 is actually terminating the
+/// wrapper (`WrapperAction::Exit`) AND the in-process stuck notification did
+/// not already fire on this same exit (avoiding double-counting or double
+/// notification).
+pub(super) fn should_persist_exit_43_streak(
+    exit_code: i32,
+    action: &WrapperAction,
+    stuck_just_crossed: bool,
+) -> bool {
+    exit_code == WRAPPER_EXIT_ALREADY_RUNNING
+        && matches!(action, WrapperAction::Exit)
+        && !stuck_just_crossed
+}
+
+/// Build the stuck-wrapper status record for an in-process threshold crossing.
+/// Exit 43 (`WRAPPER_EXIT_ALREADY_RUNNING`) is always classified as a port
+/// conflict even when child stderr did not contain `"already in use"`.
+pub(super) fn stuck_status_for_exit(
+    exit_code: i32,
+    is_port_conflict: bool,
+    streak: u32,
+) -> StuckWrapperStatus {
+    StuckWrapperStatus::new(
+        exit_code,
+        is_port_conflict || exit_code == WRAPPER_EXIT_ALREADY_RUNNING,
+        streak,
+    )
+}
+
+/// Pure state-machine transition for non-exit-43 child exits (and Windows
+/// exit-43 fallback): given current state and exit info, returns the next
+/// action and mutates state accordingly.
 pub(super) fn next_wrapper_action(
     state: &mut WrapperState,
     exit_code: i32,
     is_port_conflict: bool,
     update_succeeded: Option<bool>, // None if not an update exit code
+    wrapper_terminating: bool,
 ) -> WrapperAction {
     // Reset the per-call transients before recording this outcome; only a
     // failure that crosses the stuck threshold / changes signature sets them
     // back to true.
     state.stuck_just_crossed = false;
     state.signature_changed = false;
+
+    // #5228: if the wrapper process itself was asked to stop (SIGTERM/SIGINT),
+    // exit cleanly regardless of the child's exit code instead of relaunching,
+    // running an update, or recording a crash streak.
+    if wrapper_terminating {
+        state.reset_failure_streak();
+        return WrapperAction::Exit;
+    }
+
     let sig = FailureSignature {
         exit_code,
         is_port_conflict,
@@ -548,6 +882,7 @@ pub(super) fn next_wrapper_action(
                 Some(true) => {
                     state.consecutive_failures = 0;
                     state.port_conflict_kills = 0;
+                    state.exit_43_reap_attempts = 0;
                     state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
                     state.reset_failure_streak();
                     WrapperAction::Update
@@ -563,27 +898,7 @@ pub(super) fn next_wrapper_action(
             }
         }
         code if code == WRAPPER_EXIT_ALREADY_RUNNING => {
-            // The child's pre-flight check_for_existing_process() saw a live
-            // node already answering on the WS/dashboard port and exited 43
-            // (#3967 stale-orphan signature). The child returns AlreadyRunning
-            // *without* printing "already in use", so the stderr-derived
-            // `is_port_conflict` is false here — but conceptually this IS a
-            // port conflict (a stale orphan holding the port), so force the
-            // flag in the recorded signature for honest messaging.
-            //
-            // The in-process streak alone never reaches the threshold here:
-            // exit 43 returns Exit and the process terminates, so on macOS
-            // launchd relaunches a fresh wrapper with a reset in-memory streak.
-            // The loop therefore ALSO persists this signature to disk (see
-            // persistent_streak_action) so consecutive exit-43 *relaunches*
-            // across processes are what actually surface the signal. We still
-            // record in-process for the rare same-process repeat.
-            let sig = FailureSignature {
-                exit_code,
-                is_port_conflict: true,
-            };
-            state.stuck_just_crossed = state.record_failure_signature(sig);
-            WrapperAction::Exit
+            next_wrapper_action_after_exit_43(state, Exit43ReapOutcome::NoOrphan)
         }
         code if code == WRAPPER_EXIT_PORT_IN_USE => {
             // Another (non-Freenet) program holds the dashboard/client API port.
@@ -602,10 +917,20 @@ pub(super) fn next_wrapper_action(
             WrapperAction::BackoffAndRelaunch { secs }
         }
         0 => {
-            // Clean exit — the wrapper is making progress, so a later failure
-            // starts a fresh stuck episode.
+            // #5228: the child exited 0 while the wrapper itself was NOT asked
+            // to stop (for example, an external SIGTERM sent only to the child
+            // daemon, or an unexpected clean exit). Do not exit the wrapper
+            // permanently: reset any stuck-crash signature streak (exit 0 is
+            // not a stuck crash), back off exponentially, and relaunch up to
+            // the consecutive-failure cap. `crash_update_wanted` and
+            // `is_probation_crash` both exclude exit 0 so no update/rollback
+            // runs on this path.
             state.reset_failure_streak();
-            WrapperAction::Exit
+            state.consecutive_failures += 1;
+            state.port_conflict_kills = 0;
+            let secs = state.backoff_secs;
+            state.backoff_secs = (state.backoff_secs * 2).min(WRAPPER_MAX_BACKOFF_SECS);
+            WrapperAction::BackoffAndRelaunch { secs }
         }
         _ => {
             // Record the failure signature on EVERY crash path (including the
@@ -616,7 +941,12 @@ pub(super) fn next_wrapper_action(
             if is_port_conflict {
                 state.port_conflict_kills += 1;
                 if state.port_conflict_kills <= WRAPPER_MAX_PORT_CONFLICT_KILLS {
-                    state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
+                    // Only reset a stale backoff when no tight failure streak is
+                    // active (e.g. after a tray Relaunch); once consecutive_failures > 0,
+                    // preserve exponential backoff across 4-exit port-conflict cycles (#6877).
+                    if state.consecutive_failures == 0 {
+                        state.backoff_secs = WRAPPER_INITIAL_BACKOFF_SECS;
+                    }
                     return WrapperAction::KillAndRetry;
                 }
                 // Fall through to normal crash backoff
@@ -696,8 +1026,16 @@ pub(super) enum BackoffInterrupt {
 /// Sleep for `secs` with ±20% jitter, interruptible via an optional action
 /// channel. Handles `ViewLogs` and `OpenDashboard` inline. Returns the
 /// action that interrupted the sleep so the caller can handle it.
-/// Sleeps in 1-second chunks to remain responsive to tray actions.
+/// Sleeps in 200ms slices to stay responsive to tray actions and to the wrapper
+/// shutdown flag, which returns `Quit` (#5228).
 pub(super) fn sleep_with_jitter_interruptible(
+    secs: u64,
+    action_rx: Option<&std::sync::mpsc::Receiver<super::super::tray::TrayAction>>,
+) -> BackoffInterrupt {
+    sleep_with_jitter_interruptible_with_shutdown(secs, action_rx, &WRAPPER_SHUTDOWN_REQUESTED)
+}
+
+pub(super) fn sleep_with_jitter_interruptible_with_shutdown(
     secs: u64,
     #[cfg(any(target_os = "windows", target_os = "macos"))] action_rx: Option<
         &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
@@ -705,10 +1043,21 @@ pub(super) fn sleep_with_jitter_interruptible(
     #[cfg(not(any(target_os = "windows", target_os = "macos")))] _action_rx: Option<
         &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
     >,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
 ) -> BackoffInterrupt {
     let jittered = jitter_secs(secs).max(1);
-    for _ in 0..jittered {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+    let step = std::time::Duration::from_millis(200);
+    let mut remaining = std::time::Duration::from_secs(jittered);
+    while !remaining.is_zero() {
+        if shutdown_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return BackoffInterrupt::Quit;
+        }
+        let nap = remaining.min(step);
+        std::thread::sleep(nap);
+        remaining = remaining.saturating_sub(nap);
+        if shutdown_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return BackoffInterrupt::Quit;
+        }
 
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(rx) = action_rx {
@@ -756,7 +1105,7 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
     //   - `open_log_file` notepad/open/xdg-open    (tray.rs)
     //   - `taskkill_pid` (nulls all three) and `list_freenet_processes`
     //     (`.output()` — fresh pipes, no stdin inherit), reached directly via
-    //     `kill_stale_freenet_processes` (called below) and via
+    //     `kill_stale_freenet_processes` (called in `run_wrapper_loop` after lock acquisition) and via
     //     `kill_freenet_service_processes` (the `update.rs` restart path)
     // Add any new child spawn in this module with null stdio by default.
     // See #3933 / #3934 and `.claude/rules/bug-prevention-patterns.md`
@@ -766,6 +1115,8 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
     unsafe {
         winapi::um::wincon::FreeConsole();
     }
+
+    install_wrapper_signal_handlers();
 
     use freenet::tracing::tracer::get_log_dir;
     use std::sync::mpsc;
@@ -786,17 +1137,16 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
 
     // Wrapper single-instance guard (macOS + Windows). MUST run before
     // `kill_stale_freenet_processes` and before anything user-visible.
-    // The kill helper matches the CURRENTLY-RUNNING backend child of a
-    // live wrapper, not just stale orphans; if we were to kill_stale
-    // before the single-instance check, a second wrapper would happily
-    // murder the first wrapper's backend, then see a free port/process
-    // slot, then proceed to build a duplicate tray — or, on Windows,
-    // race a freshly spawned `freenet network` against the first
-    // wrapper's own respawn of its just-killed child, both reading and
-    // (pre-#5132-fix) non-atomically rewriting config.toml. The guard is
-    // immune to that race because it inspects wrapper-level state (a
-    // lockfile on macOS, a named kernel mutex on Windows, held by the
-    // first wrapper process) rather than backend state.
+    // On Windows, `taskkill` matches the CURRENTLY-RUNNING backend child of a
+    // live wrapper, not just stale orphans; if we were to kill_stale before
+    // the single-instance check, a second wrapper would kill the first
+    // wrapper's backend and race a freshly spawned `freenet network` against
+    // the first wrapper's own respawn, both reading and (pre-#5132-fix)
+    // non-atomically rewriting config.toml. On macOS/Unix the orphan reaper
+    // already restricts reaping to PPID==1 orphans (#6097), so keeping the
+    // lock first is defense-in-depth and prevents duplicate trays. The guard
+    // inspects wrapper-level state (a lockfile on macOS, a named kernel mutex
+    // on Windows, held by the first wrapper process) rather than backend state.
     //
     // macOS: phase-1 smoke test on 2026-04-22 reproduced a duplicate
     // tray whenever launchd's RunAtLoad fired while the user's open-
@@ -836,6 +1186,9 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
         const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
         let mut outcome = acquire_wrapper_single_instance_lock();
         for _ in 1..RETRY_ATTEMPTS {
+            if wrapper_shutdown_requested() {
+                return Ok(());
+            }
             if !matches!(outcome, AcquireWrapperLockOutcome::AnotherWrapperRunning) {
                 break;
             }
@@ -884,12 +1237,6 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
         }
     };
 
-    // Kill stale freenet network processes from a previous wrapper instance.
-    // Runs AFTER the single-instance lock so we only ever kill orphans:
-    // any live peer wrapper holds the lock and would have blocked us
-    // above. Concurrent overlap cases exit silently before reaching here.
-    kill_stale_freenet_processes(&log_dir);
-
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         use super::super::tray::{TrayAction, WrapperStatus};
@@ -906,6 +1253,11 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
         let version_owned = version.to_string();
         let log_dir_clone = log_dir.clone();
 
+        // Read before anything below can write the first-run marker, or a new
+        // install would look like an old one.
+        #[cfg(target_os = "macos")]
+        let launch = launch_evidence();
+
         // macOS: handle Launch at Login state BEFORE building the tray so
         // the menu item's check state reads the final filesystem truth.
         // Previously this ran on the wrapper thread, after the tray was
@@ -918,21 +1270,26 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
 
         // macOS: one-shot CLI symlink setup (`freenet`/`fdev` on PATH via
         // /usr/local/bin). Runs on its OWN background thread, not inline
-        // here: unlike Launch at Login above, this can pop a blocking
-        // administrator-privileges password dialog (see cli_symlinks.rs),
-        // and that must never delay the tray icon from appearing.
+        // here: unlike Launch at Login above, on a new install this can pop
+        // a blocking administrator-privileges password dialog (see
+        // cli_symlinks.rs), and that must never delay the tray icon from
+        // appearing.
         #[cfg(target_os = "macos")]
         {
             let log_dir_for_cli_symlinks = log_dir.clone();
             std::thread::spawn(move || {
-                macos_ensure_cli_symlinks(&log_dir_for_cli_symlinks);
+                macos_ensure_cli_symlinks(&log_dir_for_cli_symlinks, launch);
             });
         }
 
         // Wrapper loop runs on a background thread
         let loop_handle = std::thread::spawn(move || {
             let result = run_wrapper_loop(&log_dir_clone, Some((&action_rx, &status_tx)));
+            // Signal cleanup BEFORE dropping `status_tx` so when the tray sees
+            // `status_rx` disconnect (`TrayLoopEvent::WrapperExited`) and waits
+            // on `cleanup_done_rx`, cleanup is already complete (#5228).
             cleanup_tx.send(()).ok();
+            drop(status_tx);
             result
         });
 
@@ -959,6 +1316,34 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
     }
 }
 
+/// Keep the tray up once the wrapper loop has nothing left to run, until the
+/// user quits or the process is asked to stop.
+///
+/// Only for the two ends where no other process takes over from this one:
+/// another instance is already running (exit 43), and the failure cap. The icon
+/// must stay then, since "Open Dashboard" still reaches the other instance and a
+/// vanished icon would be the only sign of giving up. SIGTERM no longer kills
+/// the process outright, so the hold must answer it too (#5228).
+///
+/// Never hold after `spawn_new_wrapper`: this process owns the single-instance
+/// lock, so the replacement would give up and leave no node running.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn hold_tray_until_quit(
+    action_rx: &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    while !shutdown_flag.load(std::sync::atomic::Ordering::Acquire) {
+        match action_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(super::super::tray::TrayAction::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                return;
+            }
+            // No loop is left to act on anything else.
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 /// Spawn `freenet update --quiet` and wait for it to complete.
 /// On Windows, uses `CREATE_NO_WINDOW` to avoid flashing a console window
 /// (the wrapper has already detached from the console via `FreeConsole`).
@@ -975,19 +1360,51 @@ pub(super) fn run_wrapper(version: &str) -> Result<()> {
 /// failed is in that log instead of nowhere (#5244, #5799). Under systemd the
 /// same output reaches the journal.
 ///
-/// `post_stop_exit_code` is `Some(code)` ONLY when this update runs as part of
-/// the node's restart cycle (the node exited `code` and the wrapper is applying
-/// the update before relaunching). In that case the node's exit code is passed
-/// through [`POST_STOP_EXIT_CODE_ENV_VAR`] so `freenet update` can drive
-/// crash-loop auto-rollback (#4073). It MUST be `None` for tray / manual
-/// "Check for Updates" invocations, which are not crashes and must never be
-/// counted toward a rollback.
+/// `post_stop_env` controls [`POST_STOP_EXIT_CODE_ENV_VAR`]:
+/// - [`PostStopEnv::ExitCode`] when this update runs after a node exit whose
+///   code should drive crash-loop auto-rollback (#4073).
+/// - [`PostStopEnv::SupervisedNoCrash`] (`""`) for periodic port-conflict
+///   update checks (#6877), keeping supervised opt-out (#6664) and download
+///   budget (#5799) enforcement active without counting toward probation.
+/// - [`PostStopEnv::Unset`] for tray / manual "Check for Updates" invocations,
+///   which are operator-initiated and must never be counted toward a rollback.
 pub(super) fn spawn_update_command(
     exe_path: &Path,
     log_dir: &Path,
-    post_stop_exit_code: Option<i32>,
+    post_stop_env: PostStopEnv,
 ) -> std::io::Result<std::process::ExitStatus> {
-    update_command(exe_path, log_dir, post_stop_exit_code).status()
+    spawn_update_command_with_shutdown(
+        exe_path,
+        log_dir,
+        post_stop_env,
+        &WRAPPER_SHUTDOWN_REQUESTED,
+    )
+}
+
+/// [`spawn_update_command`], ended early if the wrapper is asked to stop: the
+/// signal handler only sets a flag, so an unbounded wait here would ignore the
+/// stop for as long as the download takes (#5228). A stopped update is reported
+/// as [`std::io::ErrorKind::Interrupted`], which `classify_update_subprocess`
+/// does not count as an update failure. The caller carries on to its next
+/// shutdown check.
+pub(super) fn spawn_update_command_with_shutdown(
+    exe_path: &Path,
+    log_dir: &Path,
+    post_stop_env: PostStopEnv,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<std::process::ExitStatus> {
+    match spawn_update_command_until(exe_path, log_dir, post_stop_env, || {
+        shutdown_flag.load(std::sync::atomic::Ordering::Acquire)
+    }) {
+        BoundedUpdate::Finished(result) => result,
+        BoundedUpdate::Stopped { .. } => {
+            log_wrapper_event(log_dir, "Wrapper shutdown requested, stopped the update");
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "update stopped by wrapper shutdown",
+            ))
+        }
+    }
 }
 
 /// How a time-bounded `freenet update` ended ([`spawn_update_command_bounded`]).
@@ -1001,30 +1418,32 @@ pub(super) enum BoundedUpdate {
     Stopped { replaced: bool },
 }
 
-/// [`spawn_update_command`], waiting at most `limit`. Past it the child is
-/// stopped ([`wait_until`]). A stop can land between the two renames of
-/// `replace_binary`, which leave no binary in place, so the moved-aside binary
-/// is then put back ([`restore_binary_after_stop`]); not when the child could
-/// not be reaped, since it may still be running. Whether the binary changed is
-/// judged by content ([`binary_identity`]), taken before and after.
+/// [`spawn_update_command`], waiting at most `limit`. Past it, or once the
+/// wrapper is asked to stop, the child is stopped ([`wait_until`]). A stop can
+/// land between the two renames of `replace_binary`, which leave no binary in
+/// place, so the moved-aside binary is then put back
+/// ([`restore_binary_after_stop`]); not when the child could not be reaped,
+/// since it may still be running. Whether the binary changed is judged by
+/// content ([`binary_identity`]), taken before and after.
 ///
 /// Not everything a stop interrupts is restored. On macOS a kill can leave
 /// the DMG mounted (it is mounted inside a fresh temporary directory, which
-/// nothing detaches or removes later), a copy's staging directory behind (the
-/// next attempt clears it), or a detached bundle updater that times out
-/// waiting.
+/// nothing detaches or removes later), a copy's staging directory behind, or a
+/// detached bundle updater. That updater waits for this wrapper to exit: after
+/// a timeout it gives up waiting, but after a wrapper shutdown it finishes the
+/// swap and reopens the app.
 pub(super) fn spawn_update_command_bounded(
     exe_path: &Path,
     log_dir: &Path,
-    post_stop_exit_code: Option<i32>,
+    post_stop_env: PostStopEnv,
     limit: std::time::Duration,
 ) -> BoundedUpdate {
     // The limit is read through the crate's `TimeSource` (`RealTime`, whose
     // epoch is its creation), as the DST rule requires; this supervisor runs
     // outside any simulation, so real time is what it should measure.
     let clock = RealTime::new();
-    spawn_update_command_until(exe_path, log_dir, post_stop_exit_code, || {
-        clock.now() >= limit
+    spawn_update_command_until(exe_path, log_dir, post_stop_env, || {
+        clock.now() >= limit || wrapper_shutdown_requested()
     })
 }
 
@@ -1033,11 +1452,11 @@ pub(super) fn spawn_update_command_bounded(
 pub(super) fn spawn_update_command_until(
     exe_path: &Path,
     log_dir: &Path,
-    post_stop_exit_code: Option<i32>,
+    post_stop_env: PostStopEnv,
     stop_now: impl FnMut() -> bool,
 ) -> BoundedUpdate {
     let before = binary_identity(exe_path);
-    let child = match update_command(exe_path, log_dir, post_stop_exit_code).spawn() {
+    let child = match update_command(exe_path, log_dir, post_stop_env).spawn() {
         Ok(child) => child,
         Err(e) => return BoundedUpdate::Finished(Err(e)),
     };
@@ -1180,10 +1599,10 @@ pub(super) fn restore_binary_after_stop(
 
 /// The `freenet update` command every wrapper update path runs, with all three
 /// standard handles set explicitly (see [`spawn_update_command`]).
-fn update_command(
+pub(super) fn update_command(
     exe_path: &Path,
     log_dir: &Path,
-    post_stop_exit_code: Option<i32>,
+    post_stop_env: PostStopEnv,
 ) -> std::process::Command {
     let (stdout, stderr) = update_output_stdio(log_dir);
     let mut cmd = std::process::Command::new(exe_path);
@@ -1192,11 +1611,19 @@ fn update_command(
         .stdout(stdout)
         .stderr(stderr);
 
-    if let Some(code) = post_stop_exit_code {
-        cmd.env(
-            super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR,
-            code.to_string(),
-        );
+    match post_stop_env {
+        PostStopEnv::Unset => {
+            cmd.env_remove(super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR);
+        }
+        PostStopEnv::SupervisedNoCrash => {
+            cmd.env(super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR, "");
+        }
+        PostStopEnv::ExitCode(code) => {
+            cmd.env(
+                super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR,
+                code.to_string(),
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -1233,7 +1660,26 @@ pub(super) fn update_output_stdio(log_dir: &Path) -> (std::process::Stdio, std::
 /// exit to avoid two wrappers). Returns `false` on failure (caller should
 /// fall through to relaunch the child with the current wrapper instead of
 /// leaving the user with no running node).
+///
+/// Also returns `true`, without spawning anything, if the wrapper was asked to
+/// stop while the update ran: a replacement would outlive the stop (#5228).
 fn spawn_new_wrapper(exe_path: &Path, log_dir: &Path) -> bool {
+    spawn_new_wrapper_with_shutdown(exe_path, log_dir, &WRAPPER_SHUTDOWN_REQUESTED)
+}
+
+pub(super) fn spawn_new_wrapper_with_shutdown(
+    exe_path: &Path,
+    log_dir: &Path,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if shutdown_flag.load(std::sync::atomic::Ordering::Acquire) {
+        log_wrapper_event(
+            log_dir,
+            "Wrapper shutdown requested, not starting a new wrapper",
+        );
+        return true;
+    }
+
     let mut cmd = std::process::Command::new(exe_path);
     cmd.args(["service", "run-wrapper"])
         .stdin(std::process::Stdio::null())
@@ -1290,20 +1736,16 @@ const NETWORK_PROBE_ADDR: &str = "freenet.org:443";
 /// the wrapper loop starts.
 fn wait_for_network_ready(
     log_dir: &Path,
-    #[cfg(any(target_os = "windows", target_os = "macos"))] action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
+    #[cfg(any(target_os = "windows", target_os = "macos"))] tray_inbox: Option<TrayInbox<'_>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _tray_inbox: Option<()>,
 ) -> bool {
     wait_for_network_ready_inner(
         log_dir,
         NETWORK_PROBE_ADDR,
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        action_rx,
+        tray_inbox,
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        _action_rx,
+        _tray_inbox,
     )
 }
 
@@ -1311,14 +1753,32 @@ fn wait_for_network_ready(
 pub(super) fn wait_for_network_ready_inner(
     log_dir: &Path,
     probe_addr: &str,
-    #[cfg(any(target_os = "windows", target_os = "macos"))] action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _action_rx: Option<
-        &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
-    >,
+    #[cfg(any(target_os = "windows", target_os = "macos"))] tray_inbox: Option<TrayInbox<'_>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _tray_inbox: Option<()>,
+) -> bool {
+    wait_for_network_ready_inner_with_shutdown(
+        log_dir,
+        probe_addr,
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        tray_inbox,
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        _tray_inbox,
+        &WRAPPER_SHUTDOWN_REQUESTED,
+    )
+}
+
+pub(super) fn wait_for_network_ready_inner_with_shutdown(
+    log_dir: &Path,
+    probe_addr: &str,
+    #[cfg(any(target_os = "windows", target_os = "macos"))] tray_inbox: Option<TrayInbox<'_>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _tray_inbox: Option<()>,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
 ) -> bool {
     use std::net::ToSocketAddrs;
+
+    if shutdown_flag.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
 
     // Note: `to_socket_addrs()` is a blocking OS resolver call that can take
     // 15-30s on Windows when the network is down. The iteration count between
@@ -1339,14 +1799,17 @@ pub(super) fn wait_for_network_ready_inner(
 
     for _ in 0..max_checks {
         let jittered = jitter_secs(NETWORK_READINESS_CHECK_INTERVAL_SECS);
-        std::thread::sleep(std::time::Duration::from_secs(jittered.max(1)));
+        let sleep_dur = std::time::Duration::from_secs(jittered.max(1));
 
-        // Allow the user to quit via the tray during the network wait
+        // Allow the user to quit via the tray (or a wrapper shutdown signal)
+        // during the network wait while preserving non-Quit actions (Stop,
+        // Start, ViewLogs, etc.) in the shared pending buffer (#6097, #5228).
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(rx) = action_rx {
-            if let Ok(super::super::tray::TrayAction::Quit) = rx.try_recv() {
-                return false;
-            }
+        let keep_going = sleep_interruptible_with_shutdown(sleep_dur, tray_inbox, shutdown_flag);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let keep_going = sleep_interruptible_with_shutdown(sleep_dur, None, shutdown_flag);
+        if !keep_going {
+            return false;
         }
 
         if probe_addr.to_socket_addrs().is_ok() {
@@ -1381,16 +1844,40 @@ fn run_wrapper_loop(
     let exe_path = std::env::current_exe().context("Failed to get current executable")?;
 
     let mut state = WrapperState::new();
+    // Non-Quit tray actions clicked while waiting on orphan reaping are
+    // buffered here so they are preserved across the reap wait (#6097).
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let pending_tray_actions = std::cell::RefCell::new(std::collections::VecDeque::<
+        super::super::tray::TrayAction,
+    >::new());
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let tray_inbox = tray.map(|(rx, _)| (rx, &pending_tray_actions));
+
+    // Reap stale orphaned `freenet network` / `freenet-bin network` processes
+    // from a previous wrapper instance. Runs AFTER the single-instance lock in
+    // `run_wrapper` (so any live peer wrapper already caused us to exit before
+    // spawning this loop) and inside this background thread so the tray UI
+    // stays responsive and `TrayAction::Quit` can interrupt the wait (#6097).
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if !kill_stale_freenet_processes(log_dir, tray_inbox) {
+        return Ok(()); // User requested Quit during orphan reap wait
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    if !kill_stale_freenet_processes(log_dir, None) {
+        return Ok(()); // Shutdown signal received during orphan reap wait
+    }
 
     // On first launch, wait for network connectivity before spawning the node.
     // This prevents the node from starting in a degraded state when the wrapper
     // is auto-started at login before the network stack is ready (see #3716).
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    if !wait_for_network_ready(log_dir, tray.map(|(rx, _)| rx)) {
-        return Ok(()); // User requested Quit during network wait
+    if !wait_for_network_ready(log_dir, tray_inbox) {
+        return Ok(()); // User requested Quit or shutdown signal during network wait
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    wait_for_network_ready(log_dir, None);
+    if !wait_for_network_ready(log_dir, None) {
+        return Ok(()); // Shutdown signal received during network wait
+    }
 
     // First-run onboarding: if this user has never launched the tray wrapper
     // before, open the dashboard in their browser once the HTTP server comes
@@ -1414,6 +1901,46 @@ fn run_wrapper_loop(
     #[cfg(target_os = "macos")]
     let quic_stop_note = log_dir.join(freenet::QUIC_BREAKER_STOP_NOTE_FILE);
     loop {
+        if wrapper_shutdown_requested() {
+            log_wrapper_event(log_dir, "Wrapper shutdown requested, exiting cleanly");
+            return Ok(());
+        }
+
+        // Honor any tray actions buffered during orphan reaping before spawning
+        // the node (so Quit exits immediately, Stop enters the stopped state
+        // even if preceded by Start/Restart, and redundant pre-spawn Restart is
+        // consumed without killing the freshly launched node).
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let skip_spawn_for_stop = {
+            let plan = drain_pre_spawn_tray_actions(&mut pending_tray_actions.borrow_mut());
+            if plan.open_logs {
+                super::super::tray::open_log_file();
+            }
+            match plan.outcome {
+                PreSpawnTrayOutcome::Quit => return Ok(()),
+                PreSpawnTrayOutcome::Stop => true,
+                PreSpawnTrayOutcome::Proceed => false,
+            }
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let skip_spawn_for_stop = false;
+
+        if skip_spawn_for_stop {
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if let Some((action_rx, status_tx)) = tray {
+                if !wait_while_stopped(
+                    log_dir,
+                    &exe_path,
+                    action_rx,
+                    &pending_tray_actions,
+                    status_tx,
+                ) {
+                    return Ok(());
+                }
+            }
+            continue;
+        }
+
         // Notify tray that we're starting
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some((_, status_tx)) = tray {
@@ -1487,10 +2014,25 @@ fn run_wrapper_loop(
                 }
             }
 
+            // If the wrapper itself received SIGTERM/SIGINT, forward SIGTERM
+            // to the child with a grace period before escalating to SIGKILL,
+            // recording the macOS QUIC stop note first so deliberate shutdown
+            // is never misread as a crash (#5228, #5940).
+            if wrapper_shutdown_requested() {
+                log_wrapper_event(
+                    log_dir,
+                    "Shutdown signal received, stopping freenet child gracefully...",
+                );
+                #[cfg(target_os = "macos")]
+                freenet::record_quic_breaker_deliberate_stop(&quic_stop_note, child.id());
+                stop_child_gracefully(&mut child, log_dir);
+                return Ok(());
+            }
+
             // Process tray actions while child is running
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if let Some((action_rx, status_tx)) = tray {
-                if let Ok(action) = action_rx.try_recv() {
+                if let Some(action) = next_tray_action(action_rx, &pending_tray_actions) {
                     match action {
                         super::super::tray::TrayAction::Quit => {
                             #[cfg(target_os = "macos")]
@@ -1538,7 +2080,8 @@ fn run_wrapper_loop(
                             // Exit 2 means already up to date — no restart needed.
                             status_tx.send(WrapperStatus::Updating).ok();
                             // Manual tray check: not a crash, so no post-stop code.
-                            let result = spawn_update_command(&exe_path, log_dir, None);
+                            let result =
+                                spawn_update_command(&exe_path, log_dir, PostStopEnv::Unset);
                             match result {
                                 Ok(s) if s.success() => {
                                     log_wrapper_event(
@@ -1627,71 +2170,14 @@ fn run_wrapper_loop(
         if exit_code == SENTINEL_STOP {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             if let Some((action_rx, status_tx)) = tray {
-                status_tx.send(WrapperStatus::Stopped).ok();
-                loop {
-                    if let Ok(action) = action_rx.try_recv() {
-                        match action {
-                            super::super::tray::TrayAction::Start
-                            | super::super::tray::TrayAction::Restart => {
-                                log_wrapper_event(log_dir, "Start requested via tray");
-                                break; // exit stopped loop, outer loop will relaunch
-                            }
-                            super::super::tray::TrayAction::Quit => {
-                                return Ok(());
-                            }
-                            super::super::tray::TrayAction::ViewLogs => {
-                                super::super::tray::open_log_file();
-                            }
-                            super::super::tray::TrayAction::CheckUpdate => {
-                                // Allow checking for updates even while stopped
-                                status_tx.send(WrapperStatus::Updating).ok();
-                                // Manual tray check: not a crash, so no post-stop code.
-                                let result = spawn_update_command(&exe_path, log_dir, None);
-                                match result {
-                                    Ok(s) if s.success() => {
-                                        log_wrapper_event(
-                                            log_dir,
-                                            "Update installed while stopped, restarting wrapper...",
-                                        );
-                                        status_tx.send(WrapperStatus::UpdatedRestarting).ok();
-                                        if spawn_new_wrapper(&exe_path, log_dir) {
-                                            return Ok(());
-                                        }
-                                        // Spawn failed. Exit stopped state and
-                                        // relaunch child with the current wrapper.
-                                        break;
-                                    }
-                                    Ok(s)
-                                        if s.code()
-                                            == Some(
-                                                super::super::update::EXIT_CODE_BUNDLE_UPDATE_STAGED,
-                                            ) =>
-                                    {
-                                        log_wrapper_event(
-                                            log_dir,
-                                            "Bundle update staged while stopped; exiting for updater",
-                                        );
-                                        status_tx.send(WrapperStatus::UpdatedRestarting).ok();
-                                        return Ok(());
-                                    }
-                                    Ok(_) => {
-                                        log_wrapper_event(log_dir, "No update available");
-                                        status_tx.send(WrapperStatus::UpToDate).ok();
-                                    }
-                                    Err(e) => {
-                                        log_wrapper_event(
-                                            log_dir,
-                                            &format!("Update check failed: {e}"),
-                                        );
-                                    }
-                                }
-                            }
-                            // These actions are no-ops while the node is stopped.
-                            super::super::tray::TrayAction::OpenDashboard
-                            | super::super::tray::TrayAction::Stop => {}
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                if !wait_while_stopped(
+                    log_dir,
+                    &exe_path,
+                    action_rx,
+                    &pending_tray_actions,
+                    status_tx,
+                ) {
+                    return Ok(());
                 }
             }
             continue;
@@ -1703,6 +2189,10 @@ fn run_wrapper_loop(
             .then(|| std::fs::read_to_string(&stderr_path).unwrap_or_default())
             .map(|s| s.contains("already in use"))
             .unwrap_or(false);
+
+        // Sample whether the wrapper itself received a shutdown signal before
+        // running any post-exit update, probation check, or relaunch (#5228).
+        let wrapper_terminating = wrapper_shutdown_requested();
 
         // #4073 crash-loop auto-rollback (in-process). The exit-42 path below
         // handles the voluntary-update code. Here we catch the OTHER non-graceful
@@ -1723,11 +2213,12 @@ fn run_wrapper_loop(
         // `freenet update` (which finds no marker -> Proceed). Both are safe; the
         // in-process gate just avoids an unnecessary subprocess in the common
         // committed-crash case where we have the marker check in hand.
-        let probation_crash = is_probation_crash(
-            exit_code,
-            is_port_conflict,
-            super::super::rollback::read_unexpired_probation().is_some(),
-        );
+        let probation_crash = !wrapper_terminating
+            && is_probation_crash(
+                exit_code,
+                is_port_conflict,
+                super::super::rollback::read_unexpired_probation().is_some(),
+            );
         //
         // Exit 46 (the update-check task died, #5974) also reaches this block,
         // but `freenet update` does not count it as a crash: it takes the
@@ -1773,7 +2264,7 @@ fn run_wrapper_loop(
             }
         } else if probation_crash {
             log_wrapper_event(log_dir, &probation_stop_log_line(exit_code));
-            let result = spawn_update_command(&exe_path, log_dir, Some(exit_code));
+            let result = spawn_update_command(&exe_path, log_dir, PostStopEnv::ExitCode(exit_code));
             if matches!(
                 super::super::update::classify_update_subprocess(&result),
                 super::super::update::UpdateSubprocessOutcome::BinaryReplaced
@@ -1799,7 +2290,7 @@ fn run_wrapper_loop(
         // renaming a running executable. The new binary is placed at the original
         // path, so the next child launch uses it. The .old file is cleaned up on
         // the subsequent update.
-        let update_succeeded = if exit_code == WRAPPER_EXIT_UPDATE_NEEDED {
+        let update_succeeded = if !wrapper_terminating && exit_code == WRAPPER_EXIT_UPDATE_NEEDED {
             log_wrapper_event(log_dir, "Update needed, running freenet update...");
 
             #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1809,7 +2300,7 @@ fn run_wrapper_loop(
 
             // Post-stop auto-update: pass the node's exit code so `freenet
             // update` can drive crash-loop auto-rollback (#4073).
-            let result = spawn_update_command(&exe_path, log_dir, Some(exit_code));
+            let result = spawn_update_command(&exe_path, log_dir, PostStopEnv::ExitCode(exit_code));
             let outcome = super::super::update::classify_update_subprocess(&result);
 
             // Drive the persistent auto-update failure counter used by
@@ -1860,16 +2351,51 @@ fn run_wrapper_loop(
             None
         };
 
-        // Use the tested state machine to determine next action
-        let action = next_wrapper_action(&mut state, exit_code, is_port_conflict, update_succeeded);
+        // Use the tested state machine to determine next action. On Unix, exit
+        // 43 attempts a bounded version-blind orphan reap (#5577) before
+        // deciding whether to relaunch, back off, or defer cleanly.
+        let action = if !wrapper_terminating && exit_code == WRAPPER_EXIT_ALREADY_RUNNING {
+            let Some(action) = resolve_exit_43_action(&mut state, || {
+                #[cfg(unix)]
+                {
+                    #[cfg(target_os = "macos")]
+                    let should_abort = || {
+                        wrapper_shutdown_requested() || tray_inbox.is_some_and(tray_quit_requested)
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let should_abort = wrapper_shutdown_requested;
+                    let summary = super::purge::reap_orphan_freenet_processes(
+                        log_dir,
+                        "wrapper exit 43",
+                        &should_abort,
+                    );
+                    classify_exit_43_reap_summary(&summary)
+                }
+                #[cfg(not(unix))]
+                {
+                    Exit43ReapOutcome::NoOrphan
+                }
+            }) else {
+                return Ok(());
+            };
+            action
+        } else {
+            next_wrapper_action(
+                &mut state,
+                exit_code,
+                is_port_conflict,
+                update_succeeded,
+                wrapper_terminating,
+            )
+        };
 
-        // #4382 (cross-process): an exit-43 stale-orphan relaunch — the DOMINANT
-        // #3967 manifestation — terminates this process, so the in-memory streak
-        // never accumulates (launchd relaunches `service run-wrapper` fresh each
-        // cycle). Persist the streak to disk so consecutive exit-43 relaunches
-        // surface the signal. This is the *only* path that reaches the threshold
-        // for the stable-orphan-on-port case.
-        if exit_code == WRAPPER_EXIT_ALREADY_RUNNING {
+        // #4382 (cross-process): when exit 43 terminates this wrapper process,
+        // the in-memory streak resets on relaunch, so persist the streak to
+        // disk. In-process exit-43 retries/backoffs are tracked by the
+        // in-process streak below instead of double-counting.
+        if !wrapper_terminating
+            && should_persist_exit_43_streak(exit_code, &action, state.stuck_just_crossed)
+        {
             handle_persistent_stuck_relaunch(log_dir, exit_code, /* is_port_conflict */ true);
         }
 
@@ -1885,7 +2411,7 @@ fn run_wrapper_loop(
             state.identical_failure_streak,
         ) {
             StuckLoopAction::Write => {
-                let status = StuckWrapperStatus::new(
+                let status = stuck_status_for_exit(
                     exit_code,
                     is_port_conflict,
                     state.identical_failure_streak,
@@ -1925,26 +2451,63 @@ fn run_wrapper_loop(
                 // Spawn failed — fall through to relaunch child with current wrapper.
             }
             WrapperAction::Exit => {
-                let reason = if exit_code == WRAPPER_EXIT_ALREADY_RUNNING {
+                let reason = if wrapper_terminating {
+                    "Wrapper shutdown requested, exiting cleanly"
+                } else if exit_code == WRAPPER_EXIT_ALREADY_RUNNING {
                     "Another instance is already running, exiting cleanly"
-                } else if exit_code == 0 {
-                    "Normal shutdown"
                 } else {
                     "Exiting"
                 };
                 log_wrapper_event(log_dir, reason);
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                if let Some((action_rx, _)) = tray {
+                    hold_tray_until_quit(action_rx, &WRAPPER_SHUTDOWN_REQUESTED);
+                }
                 return Ok(());
             }
             WrapperAction::KillAndRetry => {
                 log_wrapper_event(
                     log_dir,
                     &format!(
-                        "Port conflict detected (attempt {}/{WRAPPER_MAX_PORT_CONFLICT_KILLS}) — killing stale process and retrying...",
+                        "Port conflict detected (attempt {}/{WRAPPER_MAX_PORT_CONFLICT_KILLS}) — reaping orphaned process and retrying...",
                         state.port_conflict_kills,
                     ),
                 );
-                kill_stale_freenet_processes(log_dir);
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                {
+                    if !kill_stale_freenet_processes(log_dir, tray_inbox) {
+                        return Ok(());
+                    }
+                    if !sleep_interruptible(std::time::Duration::from_secs(2), tray_inbox) {
+                        return Ok(());
+                    }
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                {
+                    if !kill_stale_freenet_processes(log_dir, None) {
+                        return Ok(());
+                    }
+                    if !sleep_interruptible(std::time::Duration::from_secs(2), None) {
+                        return Ok(());
+                    }
+                }
+            }
+            WrapperAction::RetryAfterOrphanReap => {
+                log_wrapper_event(
+                    log_dir,
+                    &format!(
+                        "Reaped orphaned freenet node holding the port on exit 43 (attempt {}/{WRAPPER_MAX_PORT_CONFLICT_KILLS}), relaunching...",
+                        state.exit_43_reap_attempts,
+                    ),
+                );
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                if !sleep_interruptible(std::time::Duration::from_secs(2), tray_inbox) {
+                    return Ok(());
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                if !sleep_interruptible(std::time::Duration::from_secs(2), None) {
+                    return Ok(());
+                }
             }
             WrapperAction::BackoffAndRelaunch { secs } => {
                 if state.consecutive_failures >= WRAPPER_MAX_CONSECUTIVE_FAILURES {
@@ -1956,6 +2519,10 @@ fn run_wrapper_loop(
                             state.consecutive_failures,
                         ),
                     );
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    if let Some((action_rx, _)) = tray {
+                        hold_tray_until_quit(action_rx, &WRAPPER_SHUTDOWN_REQUESTED);
+                    }
                     return Ok(());
                 }
 
@@ -1965,7 +2532,7 @@ fn run_wrapper_loop(
                 // itself, inside the backoff wait it was going to sleep
                 // anyway (`crash_update_wanted` says when not to).
                 let mut secs = secs.saturating_sub(probation_update_took.as_secs());
-                if crash_update_wanted(
+                if let Some(post_stop_env) = crash_update_wanted(
                     exit_code,
                     is_port_conflict,
                     probation_crash,
@@ -1974,7 +2541,7 @@ fn run_wrapper_loop(
                     let run = crash_loop_update(
                         &exe_path,
                         log_dir,
-                        exit_code,
+                        post_stop_env,
                         state.consecutive_failures,
                         || {
                             #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1985,6 +2552,8 @@ fn run_wrapper_loop(
                     );
                     match run.next {
                         CrashLoopUpdateNext::RestartWrapper => {
+                            clear_stuck_status_file(log_dir);
+                            clear_stuck_streak_file(log_dir);
                             #[cfg(any(target_os = "windows", target_os = "macos"))]
                             if let Some((_, status_tx)) = tray {
                                 status_tx.send(WrapperStatus::UpdatedRestarting).ok();
@@ -1992,8 +2561,12 @@ fn run_wrapper_loop(
                             if spawn_new_wrapper(&exe_path, log_dir) {
                                 return Ok(());
                             }
+                            state = WrapperState::new();
+                            continue;
                         }
                         CrashLoopUpdateNext::ExitForBundleUpdater => {
+                            clear_stuck_status_file(log_dir);
+                            clear_stuck_streak_file(log_dir);
                             #[cfg(any(target_os = "windows", target_os = "macos"))]
                             if let Some((_, status_tx)) = tray {
                                 status_tx.send(WrapperStatus::UpdatedRestarting).ok();
@@ -2010,10 +2583,14 @@ fn run_wrapper_loop(
                     status_tx.send(WrapperStatus::Stopped).ok();
                 }
 
-                log_wrapper_event(
-                    log_dir,
-                    &format!("Exited with code {exit_code}, restarting after {secs}s backoff..."),
-                );
+                let msg = if exit_code == 0 {
+                    format!(
+                        "Child exited unexpectedly with code 0 (wrapper was not asked to stop), restarting after {secs}s backoff..."
+                    )
+                } else {
+                    format!("Exited with code {exit_code}, restarting after {secs}s backoff...")
+                };
+                log_wrapper_event(log_dir, &msg);
                 // Loop: CheckUpdate resumes backoff; Relaunch/Quit/Completed break out.
                 loop {
                     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -2038,7 +2615,8 @@ fn run_wrapper_loop(
                                 status_tx.send(WrapperStatus::Updating).ok();
                                 // Manual "Check for Updates" during backoff: not
                                 // a crash, so no post-stop code (#4073).
-                                let result = spawn_update_command(&exe_path, log_dir, None);
+                                let result =
+                                    spawn_update_command(&exe_path, log_dir, PostStopEnv::Unset);
                                 let outcome =
                                     super::super::update::classify_update_subprocess(&result);
 
@@ -2104,8 +2682,7 @@ fn run_wrapper_loop(
                                                 s.code()
                                             )
                                         } else {
-                                            // Unreachable: classify returns
-                                            // SpawnFailed for Err results.
+                                            // Stopped by a wrapper shutdown.
                                             "Update check failed".to_string()
                                         };
                                         log_wrapper_event(log_dir, &msg);
@@ -2453,32 +3030,288 @@ fn cleanup_old_wrapper_logs(log_dir: &Path) {
     }
 }
 
-/// Kill stale `freenet network` processes from a previous wrapper instance.
-/// Called at wrapper startup and on port-conflict retry.
-pub(super) fn kill_stale_freenet_processes(log_dir: &Path) {
-    #[cfg(unix)]
-    {
-        // Scope to current user to avoid killing other users' processes on shared machines.
-        // Mirrors the macOS wrapper script: pkill -f -u "$(id -u)" "freenet network"
-        let uid = std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .unwrap_or_default();
-        let uid = uid.trim();
-        let status = std::process::Command::new("pkill")
-            .args(["-f", "-u", uid, "freenet network"])
-            .status();
-        if let Ok(s) = status {
-            if s.success() {
-                log_wrapper_event(
-                    log_dir,
-                    "Killed stale freenet network process(es) on startup",
-                );
-                std::thread::sleep(std::time::Duration::from_secs(2));
+/// Borrowed tray action channel plus a local buffer preserving non-Quit actions
+/// received during orphan reaping waits.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) type TrayInbox<'a> = (
+    &'a std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
+    &'a std::cell::RefCell<std::collections::VecDeque<super::super::tray::TrayAction>>,
+);
+
+/// Decision produced by [`drain_pre_spawn_tray_actions`] from tray actions
+/// buffered while the wrapper waited on startup or port-conflict reaping.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreSpawnTrayOutcome {
+    Proceed,
+    Stop,
+    Quit,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PreSpawnTrayPlan {
+    pub(super) outcome: PreSpawnTrayOutcome,
+    pub(super) open_logs: bool,
+}
+
+/// Resolve buffered tray actions before spawning the node.
+///
+/// - `Quit` takes immediate precedence and exits the wrapper.
+/// - `Start` / `Restart` vs `Stop` are resolved in click order (last wins),
+///   dropping pre-spawn `Start`/`Restart` so a `[Start, Stop]` sequence stays
+///   stopped and a pre-spawn `Restart` does not immediately kill the freshly
+///   launched node.
+/// - `ViewLogs` is reported via `open_logs`.
+/// - `CheckUpdate` is preserved in FIFO order in `pending`.
+/// - `OpenDashboard` is preserved in `pending` when proceeding (so it opens
+///   once the node starts) and cleared when stopping.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn drain_pre_spawn_tray_actions(
+    pending: &mut std::collections::VecDeque<super::super::tray::TrayAction>,
+) -> PreSpawnTrayPlan {
+    use super::super::tray::TrayAction;
+
+    let mut stop_requested = false;
+    let mut open_logs = false;
+    let mut open_dashboard = false;
+    let mut deferred = std::collections::VecDeque::new();
+
+    while let Some(action) = pending.pop_front() {
+        match action {
+            TrayAction::Quit => {
+                pending.clear();
+                return PreSpawnTrayPlan {
+                    outcome: PreSpawnTrayOutcome::Quit,
+                    open_logs: false,
+                };
+            }
+            TrayAction::Stop => {
+                stop_requested = true;
+                open_dashboard = false;
+            }
+            TrayAction::Start | TrayAction::Restart => {
+                stop_requested = false;
+            }
+            TrayAction::ViewLogs => {
+                open_logs = true;
+            }
+            TrayAction::OpenDashboard => {
+                open_dashboard = true;
+            }
+            TrayAction::CheckUpdate => {
+                deferred.push_back(TrayAction::CheckUpdate);
             }
         }
+    }
+
+    if !stop_requested && open_dashboard {
+        deferred.push_back(TrayAction::OpenDashboard);
+    }
+    *pending = deferred;
+
+    PreSpawnTrayPlan {
+        outcome: if stop_requested {
+            PreSpawnTrayOutcome::Stop
+        } else {
+            PreSpawnTrayOutcome::Proceed
+        },
+        open_logs,
+    }
+}
+
+/// Pop the next buffered tray action, or poll `rx` without treating a
+/// disconnected channel as Quit (a tray-less wrapper keeps running headless).
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn next_tray_action(
+    rx: &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
+    pending: &std::cell::RefCell<std::collections::VecDeque<super::super::tray::TrayAction>>,
+) -> Option<super::super::tray::TrayAction> {
+    if let Some(action) = pending.borrow_mut().pop_front() {
+        return Some(action);
+    }
+    rx.try_recv().ok()
+}
+
+/// Wait in the tray-stopped state until Start/Restart (returns `true`) or
+/// Quit / staged bundle update / wrapper relaunch (returns `false`).
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn wait_while_stopped(
+    log_dir: &Path,
+    exe_path: &Path,
+    action_rx: &std::sync::mpsc::Receiver<super::super::tray::TrayAction>,
+    pending: &std::cell::RefCell<std::collections::VecDeque<super::super::tray::TrayAction>>,
+    status_tx: &std::sync::mpsc::Sender<super::super::tray::WrapperStatus>,
+) -> bool {
+    use super::super::tray::WrapperStatus;
+    let exe_path = exe_path.to_path_buf();
+    status_tx.send(WrapperStatus::Stopped).ok();
+    loop {
+        if wrapper_shutdown_requested() {
+            log_wrapper_event(log_dir, "Wrapper shutdown requested while stopped, exiting");
+            return false;
+        }
+        if let Some(action) = next_tray_action(action_rx, pending) {
+            match action {
+                super::super::tray::TrayAction::Start | super::super::tray::TrayAction::Restart => {
+                    log_wrapper_event(log_dir, "Start requested via tray");
+                    return true;
+                }
+                super::super::tray::TrayAction::Quit => {
+                    return false;
+                }
+                super::super::tray::TrayAction::ViewLogs => {
+                    super::super::tray::open_log_file();
+                }
+                super::super::tray::TrayAction::CheckUpdate => {
+                    status_tx.send(WrapperStatus::Updating).ok();
+                    let result = spawn_update_command(&exe_path, log_dir, PostStopEnv::Unset);
+                    match result {
+                        Ok(s) if s.success() => {
+                            log_wrapper_event(
+                                log_dir,
+                                "Update installed while stopped, restarting wrapper...",
+                            );
+                            status_tx.send(WrapperStatus::UpdatedRestarting).ok();
+                            if spawn_new_wrapper(&exe_path, log_dir) {
+                                return false;
+                            }
+                            return true;
+                        }
+                        Ok(s)
+                            if s.code()
+                                == Some(super::super::update::EXIT_CODE_BUNDLE_UPDATE_STAGED) =>
+                        {
+                            log_wrapper_event(
+                                log_dir,
+                                "Bundle update staged while stopped; exiting for updater",
+                            );
+                            status_tx.send(WrapperStatus::UpdatedRestarting).ok();
+                            return false;
+                        }
+                        Ok(_) => {
+                            log_wrapper_event(log_dir, "No update available");
+                            status_tx.send(WrapperStatus::UpToDate).ok();
+                        }
+                        Err(e) => {
+                            log_wrapper_event(log_dir, &format!("Update check failed: {e}"));
+                        }
+                    }
+                }
+                super::super::tray::TrayAction::OpenDashboard
+                | super::super::tray::TrayAction::Stop => {}
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// Check whether `TrayAction::Quit` arrived while preserving all other tray
+/// actions in `pending`.
+///
+/// A disconnected tray channel returns `false`: if tray startup fails,
+/// `tray.rs` drops `action_tx` so the wrapper continues running headless
+/// (rather than exiting 0 and causing launchd's `KeepAlive.SuccessfulExit=false`
+/// to leave the user with no node).
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub(super) fn tray_quit_requested((rx, pending): TrayInbox<'_>) -> bool {
+    if pending
+        .borrow()
+        .iter()
+        .any(|a| matches!(a, super::super::tray::TrayAction::Quit))
+    {
+        return true;
+    }
+    loop {
+        match rx.try_recv() {
+            Ok(super::super::tray::TrayAction::Quit) => return true,
+            Ok(other) => pending.borrow_mut().push_back(other),
+            Err(
+                std::sync::mpsc::TryRecvError::Empty | std::sync::mpsc::TryRecvError::Disconnected,
+            ) => return false,
+        }
+    }
+}
+
+/// Sleep for `duration` in 200ms slices, returning `false` immediately if the
+/// wrapper receives a shutdown signal or the tray requests Quit (while
+/// preserving other tray actions in `pending`).
+pub(super) fn sleep_interruptible(
+    duration: std::time::Duration,
+    #[cfg(any(target_os = "windows", target_os = "macos", test))] tray_inbox: Option<TrayInbox<'_>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos", test)))] _tray_inbox: Option<()>,
+) -> bool {
+    sleep_interruptible_with_shutdown(
+        duration,
+        #[cfg(any(target_os = "windows", target_os = "macos", test))]
+        tray_inbox,
+        #[cfg(not(any(target_os = "windows", target_os = "macos", test)))]
+        _tray_inbox,
+        &WRAPPER_SHUTDOWN_REQUESTED,
+    )
+}
+
+pub(super) fn sleep_interruptible_with_shutdown(
+    duration: std::time::Duration,
+    #[cfg(any(target_os = "windows", target_os = "macos", test))] tray_inbox: Option<TrayInbox<'_>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos", test)))] _tray_inbox: Option<()>,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let step = std::time::Duration::from_millis(200);
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        if shutdown_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos", test))]
+        if tray_inbox.is_some_and(tray_quit_requested) {
+            return false;
+        }
+        let nap = remaining.min(step);
+        std::thread::sleep(nap);
+        remaining = remaining.saturating_sub(nap);
+    }
+    let stopped = shutdown_flag.load(std::sync::atomic::Ordering::Acquire);
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    let stopped = stopped || tray_inbox.is_some_and(tray_quit_requested);
+    !stopped
+}
+
+/// Reap stale orphaned `freenet network` / `freenet-bin network` processes
+/// from a previous wrapper instance. Called at wrapper loop startup and on
+/// port-conflict retry (#6097).
+///
+/// Returns `true` to continue, or `false` if the user requested Quit via the
+/// tray while waiting for orphans to exit.
+pub(super) fn kill_stale_freenet_processes(
+    log_dir: &Path,
+    #[cfg(any(target_os = "windows", target_os = "macos"))] tray_inbox: Option<TrayInbox<'_>>,
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))] _tray_inbox: Option<()>,
+) -> bool {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        let should_abort =
+            || wrapper_shutdown_requested() || tray_inbox.is_some_and(tray_quit_requested);
+        #[cfg(not(target_os = "macos"))]
+        let should_abort = || wrapper_shutdown_requested();
+
+        let summary =
+            super::purge::reap_orphan_freenet_processes(log_dir, "wrapper", &should_abort);
+        if summary.aborted {
+            return false;
+        }
+        if summary.signaled > 0 && summary.escalated == 0 {
+            #[cfg(target_os = "macos")]
+            if !sleep_interruptible(std::time::Duration::from_secs(2), tray_inbox) {
+                return false;
+            }
+            #[cfg(not(target_os = "macos"))]
+            if !sleep_interruptible(std::time::Duration::from_secs(2), None) {
+                return false;
+            }
+        }
+        true
     }
 
     #[cfg(target_os = "windows")]
@@ -2489,7 +3322,9 @@ pub(super) fn kill_stale_freenet_processes(log_dir: &Path) {
                 log_dir,
                 "Killed stale freenet network process(es) on startup",
             );
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            sleep_interruptible(std::time::Duration::from_secs(2), tray_inbox)
+        } else {
+            true
         }
     }
 }

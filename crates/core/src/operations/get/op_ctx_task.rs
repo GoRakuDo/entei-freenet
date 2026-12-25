@@ -53,7 +53,7 @@ use crate::operations::op_ctx::{
 };
 use crate::operations::OpError;
 use crate::operations::VisitedPeers;
-use crate::operations::bootstrap::bootstrap_gateway_target;
+use crate::operations::bootstrap::{ConnectionWatch, bootstrap_gateway_target, has_no_connection};
 use crate::operations::route_attempt::{
     AttemptFailure, AttemptOrigin, LabelMode, RouteAttemptRecorder, is_existence_proof,
     report_originator_route_outcome,
@@ -610,6 +610,8 @@ async fn drive_client_get_inner(
         pinned_only: false,
         first_hops: Default::default(),
         lost_route: LostRouteWait::for_client_get(),
+        connection_watch: Some(ConnectionWatch::start()),
+        not_connected: false,
     };
 
     let (loop_result, streaming_assembly) = drive_get_with_assembly_retry(
@@ -963,6 +965,15 @@ async fn drive_client_get_inner(
             Ok(DriverOutcome::Publish(host_result))
         }
         RetryLoopOutcome::Exhausted(cause) => {
+            // Not connected to anyone (#4166): do not answer NotFound. Either
+            // the driver gave up because the node is cut off, or the retries
+            // ran out (an attempt ends at once when its connection drops) with
+            // no connection left. `saw_not_found` cannot tell a peer's answer
+            // apart here: the loopback relay also answers NotFound when the
+            // connection it forwarded over is cut.
+            if driver.not_connected || has_no_connection(op_manager) {
+                return Ok(report_not_connected(op_manager, client_tx, &driver, &cause).await);
+            }
             // Exhaustion after retry loop means every peer either responded
             // NotFound or the operation could not be forwarded at all
             // (e.g., isolated gateway with zero ring connections). Surface
@@ -1042,6 +1053,47 @@ async fn drive_client_get_inner(
         RetryLoopOutcome::Unexpected => Err(OpError::UnexpectedOpState),
         RetryLoopOutcome::InfraError(err) => Err(err),
     }
+}
+
+/// End a client GET that found this node without any connection (#4166).
+///
+/// The client gets `ErrorKind::EmptyRing`, the error a request gets while the
+/// node has no ring connection; the HTTP gateway serves its "connecting" page
+/// for it. Nothing is recorded in the not-found backoff, and the telemetry
+/// outcome is `TimeoutExhausted`: a cut-off node's NotFounds may be its own
+/// loopback relay's, so they do not show the contract is absent.
+async fn report_not_connected(
+    op_manager: &OpManager,
+    client_tx: Transaction,
+    driver: &GetRetryDriver<'_>,
+    cause: &str,
+) -> DriverOutcome {
+    tracing::info!(
+        tx = %client_tx,
+        instance_id = %driver.instance_id,
+        gave_up_early = driver.not_connected,
+        %cause,
+        "GET client: this node is not connected to any peer or gateway; \
+         returning a not-connected error to client"
+    );
+    emit_get_terminal_event(
+        op_manager,
+        client_tx,
+        driver.instance_id,
+        None,
+        GetTerminalOutcome::TimeoutExhausted,
+        false,
+        client_tx.is_sub_operation(),
+        driver.requests_sent,
+        None,
+        None,
+        None,
+        None,
+        Some(crate::tracing::GetExhaustionReason::NotConnected),
+    )
+    .await;
+    crate::node::network_status::record_op_result(crate::node::network_status::OpType::Get, false);
+    DriverOutcome::Publish(Err(ErrorKind::EmptyRing.into()))
 }
 
 // --- Retry-driver state and classification ---
@@ -1321,6 +1373,13 @@ struct GetRetryDriver<'a> {
     /// connection, and the wait for them once the retries run out (#6637).
     /// See [`GetRetryDriver::await_lost_route`].
     lost_route: LostRouteWait,
+    /// Ends this GET with a "not connected" error, instead of letting it wait
+    /// out its retries, once this node is known to be cut off (#4166). `Some`
+    /// for client GETs only: a sub-op GET has no user waiting and its callers
+    /// know only NotFound.
+    connection_watch: Option<ConnectionWatch>,
+    /// Set when `connection_watch` ended the search.
+    not_connected: bool,
 }
 
 /// Terminal value for the GET driver.
@@ -1780,6 +1839,17 @@ impl RetryDriver for GetRetryDriver<'_> {
         }
     }
 
+    fn give_up(&mut self) -> futures::future::BoxFuture<'_, ()> {
+        match &mut self.connection_watch {
+            Some(watch) => Box::pin(watch.until_not_connected(self.op_manager)),
+            None => Box::pin(std::future::pending()),
+        }
+    }
+
+    fn on_given_up(&mut self) {
+        self.not_connected = true;
+    }
+
     fn blames_timed_out_hop(&self, attempt_timeout: std::time::Duration) -> bool {
         // An attempt cut short by the GET's own deadline (#6637) says nothing
         // against a hop that could have answered within a full attempt.
@@ -1883,7 +1953,8 @@ impl GetRetryDriver<'_> {
         let Some(deadline) = self.lost_route.deadline else {
             return false;
         };
-        if self.lost_route.waited {
+        // Nor after giving up on a node that is not connected (#4166).
+        if self.lost_route.waited || self.not_connected {
             return false;
         }
         let mut eligible: Vec<PeerKeyLocation> = self
@@ -2003,7 +2074,19 @@ impl GetRetryDriver<'_> {
                 self.first_hop_pin = Some(addr);
                 break;
             }
-            tokio::time::sleep(LOST_ROUTE_POLL.min(wait_until - now)).await;
+            // With no connection left and no gateway answering, waiting on
+            // would only delay telling the client so (#4166).
+            if tokio::time::timeout(LOST_ROUTE_POLL.min(wait_until - now), self.give_up())
+                .await
+                .is_ok()
+            {
+                self.op_manager
+                    .ring
+                    .get_lost_route_wait_metrics()
+                    .record_not_back();
+                self.on_given_up();
+                return false;
+            }
             // A peer back at another address (a NAT rebinding) may already
             // have had its asks, or answered NotFound, there before the
             // retries ran out. It has had its say: stop waiting for it, and
@@ -2734,6 +2817,9 @@ async fn drive_get_with_assembly_retry(
                 break other;
             }
             RetryLoopOutcome::Exhausted(cause) => {
+                // Also when a later attempt gave up because the node is not
+                // connected (#4166): the header proved the contract exists,
+                // and the assembly failure is what the client is told.
                 if let Some((key, stream_id, includes_contract, total_size)) = failed_header {
                     let prior = assembly.error.take().unwrap_or_default();
                     assembly.error = Some(format!(
@@ -4086,6 +4172,39 @@ pub(crate) fn start_targeted_sub_op_get(
     tx
 }
 
+/// [`start_targeted_sub_op_get`] for a caller that waits on the outcome: the
+/// UPDATE originator, which re-applies a local client's update once the
+/// fetched contract is stored (#5809). Same first hop, same routed fallback on
+/// retries, same `RepairSubOp` demand origin.
+pub(crate) fn start_targeted_sub_op_get_with_outcome(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+    target: PeerKeyLocation,
+) -> (Transaction, tokio::sync::oneshot::Receiver<SubOpGetOutcome>) {
+    let op_manager = Arc::new(op_manager.clone());
+    let tx = Transaction::new::<GetMsg>();
+    let (out_tx, out_rx) = tokio::sync::oneshot::channel();
+
+    tracing::debug!(
+        %tx,
+        contract = %instance_id,
+        ?target,
+        "get: spawning targeted sub-op task (UPDATE originator auto-fetch)"
+    );
+
+    GlobalExecutor::spawn(run_sub_op_get(
+        op_manager,
+        tx,
+        instance_id,
+        true, // auto-fetch always wants the contract code
+        Some(target),
+        Some(out_tx),
+        crate::ring::DemandOrigin::RepairSubOp,
+    ));
+
+    (tx, out_rx)
+}
+
 /// Spawn a sub-operation GET that asks `target` and NO other peer, returning
 /// the outcome. For a fetch from one specific holder where routing toward the
 /// key is already known to find nothing: the stranded-holder recovery
@@ -4156,6 +4275,9 @@ async fn run_sub_op_get(
     out_tx: Option<tokio::sync::oneshot::Sender<SubOpGetOutcome>>,
     demand_origin: crate::ring::DemandOrigin,
 ) {
+    // A targeted sub-op: an UPDATE auto-fetch (fire-and-forget, or the
+    // originator's awaited form, #5809), or subscribe's stranded-holder fetch.
+    let targeted = initial_target.is_some();
     // RAII guard: same loopback-cleanup as ClientGetCompletionGuard (#4066).
     let _completion_guard = SubOpGetCompletionGuard {
         op_manager: op_manager.clone(),
@@ -4173,13 +4295,11 @@ async fn run_sub_op_get(
     )
     .await;
 
-    if let Some(out_tx) = out_tx {
-        // Receiver drop is acceptable — fire-and-forget callers expect this.
-        #[allow(clippy::let_underscore_must_use)]
-        let _ = out_tx.send(outcome);
-    } else {
-        // Fire-and-forget targeted auto-fetch. Log the outcome so operators
-        // can correlate UPDATE auto-fetch attempts to success/failure.
+    // Log an UPDATE auto-fetch's outcome when nobody receives it: the
+    // fire-and-forget form, or an originator that stopped waiting (#5809), so
+    // operators can still correlate the attempt to its result. A receiver
+    // drop is otherwise acceptable.
+    if let Some(outcome) = unreceived_targeted_outcome(out_tx, outcome, targeted) {
         match outcome {
             SubOpGetOutcome::Found(_) => tracing::info!(
                 %tx,
@@ -4200,6 +4320,22 @@ async fn run_sub_op_get(
             ),
         }
     }
+}
+
+/// Deliver a sub-op GET's outcome to its waiter, and return it when it is a
+/// targeted fetch's outcome that nobody received (no waiter, or the waiter
+/// gave up), so the caller logs it. An untargeted sub-op's waiter going away
+/// is its caller's business and is not logged.
+fn unreceived_targeted_outcome(
+    out_tx: Option<tokio::sync::oneshot::Sender<SubOpGetOutcome>>,
+    outcome: SubOpGetOutcome,
+    targeted: bool,
+) -> Option<SubOpGetOutcome> {
+    let unreceived = match out_tx {
+        Some(out_tx) => out_tx.send(outcome).err(),
+        None => Some(outcome),
+    };
+    unreceived.filter(|_| targeted)
 }
 
 /// RAII guard counterpart to `ClientGetCompletionGuard` for sub-op
@@ -4322,6 +4458,8 @@ fn sub_op_driver<'a>(
         pinned_only,
         first_hops: Default::default(),
         lost_route: LostRouteWait::default(),
+        connection_watch: None,
+        not_connected: false,
     }
 }
 
@@ -9890,6 +10028,8 @@ mod tests {
             pinned_only: false,
             first_hops: Default::default(),
             lost_route: LostRouteWait::default(),
+            connection_watch: None,
+            not_connected: false,
         };
 
         assert!(
@@ -9973,12 +10113,13 @@ mod tests {
             "terminal-event attempts must come from driver.requests_sent, not \
              driver.retries + 1 (retries overcounts by one on exhaustion)"
         );
-        // attempts is wired from requests_sent (1 client-Done local + the 3
-        // direct emit-site args = 4 occurrences of `driver.requests_sent`).
+        // attempts is wired from requests_sent (1 client-Done local + the 4
+        // direct emit-site args, `report_not_connected`'s included = 5
+        // occurrences of `driver.requests_sent`).
         let count = src.matches("driver.requests_sent").count();
         assert_eq!(
-            count, 4,
-            "the four driver terminal-event attempts values must all come from \
+            count, 5,
+            "the five driver terminal-event attempts values must all come from \
              driver.requests_sent (found {count})"
         );
     }
@@ -12991,25 +13132,31 @@ mod tests {
         );
     }
 
-    /// Behavioral guard: the fire-and-forget caller (subscribe's
-    /// `fetch_contract_if_missing`) drops the oneshot receiver
-    /// immediately. The driver task's `out_tx.send(outcome)` MUST NOT
-    /// panic in that case — the `let _ =` pattern guarantees graceful
-    /// receiver-dropped handling. This test exercises the oneshot
-    /// shape independently of the driver to lock in that contract.
+    /// #5809: a targeted fetch's outcome that nobody receives is handed back
+    /// to be logged; one its waiter receives is not, and an untargeted
+    /// sub-op's is never. Sending to a dropped receiver must not panic.
     #[test]
-    fn oneshot_send_after_receiver_drop_is_silent() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<super::SubOpGetOutcome>();
+    fn unreceived_targeted_outcome_returns_only_unreceived_targeted_outcomes() {
+        use super::{SubOpGetOutcome, unreceived_targeted_outcome};
+        let infra = || SubOpGetOutcome::Infra(crate::operations::OpError::UnexpectedOpState);
+
+        // Fire-and-forget targeted fetch: no waiter.
+        assert!(unreceived_targeted_outcome(None, infra(), true).is_some());
+
+        // Targeted, the waiter gave up.
+        let (tx, rx) = tokio::sync::oneshot::channel();
         drop(rx);
-        // Mirrors the `let _ = out_tx.send(outcome)` pattern in run_sub_op_get.
-        // Should return Err(value) without panicking.
-        let result = tx.send(super::SubOpGetOutcome::Infra(
-            crate::operations::OpError::UnexpectedOpState,
-        ));
-        assert!(
-            result.is_err(),
-            "send after receiver drop must return Err, not panic"
-        );
+        assert!(unreceived_targeted_outcome(Some(tx), infra(), true).is_some());
+
+        // Targeted, the waiter receives it.
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        assert!(unreceived_targeted_outcome(Some(tx), infra(), true).is_none());
+        assert!(matches!(rx.try_recv(), Ok(SubOpGetOutcome::Infra(_))));
+
+        // Untargeted, the waiter gave up: its caller's business.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(rx);
+        assert!(unreceived_targeted_outcome(Some(tx), infra(), false).is_none());
     }
 
     /// Behavioral guard: `SubOpGetOutcome` discriminates the three
@@ -13318,8 +13465,8 @@ mod route_attempt_driver_tests {
     use crate::message::MessageStats;
     use crate::operations::route_attempt::driver_test_support::{
         Answer, Step, failed_addrs, failure_window, health_inputs, op_manager_with_peers,
-        op_manager_with_peers_and_store, recorded_sources, reject_stores, route_log,
-        serve_attempts,
+        op_manager_with_peers_and_gateways, op_manager_with_peers_and_store, recorded_sources,
+        reject_stores, route_log, serve_attempts,
     };
     use crate::router::dataset::RouteSource;
     use std::sync::atomic::Ordering;
@@ -13526,6 +13673,8 @@ mod route_attempt_driver_tests {
             pinned_only: false,
             first_hops: Default::default(),
             lost_route: LostRouteWait::for_client_get(),
+            connection_watch: Some(ConnectionWatch::start()),
+            not_connected: false,
         }
     }
 
@@ -13548,6 +13697,437 @@ mod route_attempt_driver_tests {
 
     fn addr(p: &PeerKeyLocation) -> SocketAddr {
         p.socket_addr().unwrap()
+    }
+
+    fn test_gateway(port: u16) -> PeerKeyLocation {
+        PeerKeyLocation::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            SocketAddr::from(([127, 0, 0, 1], port)),
+        )
+    }
+
+    /// Run one client GET, returning its outcome and how long it took.
+    async fn timed_client_get(
+        op_manager: &Arc<OpManager>,
+        instance_id: ContractInstanceId,
+    ) -> (DriverOutcome, std::time::Duration) {
+        let started = tokio::time::Instant::now();
+        let outcome = drive_client_get_inner(
+            op_manager,
+            Transaction::new::<GetMsg>(),
+            instance_id,
+            false,
+            false,
+            false,
+        )
+        .await
+        .expect("driver returns an outcome");
+        (outcome, started.elapsed())
+    }
+
+    fn is_not_connected(outcome: &DriverOutcome) -> bool {
+        matches!(outcome, DriverOutcome::Publish(Err(err))
+            if matches!(err.kind(), ErrorKind::EmptyRing))
+    }
+
+    fn is_not_found(outcome: &DriverOutcome) -> bool {
+        matches!(
+            outcome,
+            DriverOutcome::Publish(Ok(HostResponse::ContractResponse(
+                freenet_stdlib::client_api::ContractResponse::NotFound { .. }
+            )))
+        )
+    }
+
+    /// Report a failed dial to each of `gateways`, `after` from now.
+    fn fail_dials(op_manager: &Arc<OpManager>, gateways: &[PeerKeyLocation], after: u64) {
+        let node = op_manager.clone();
+        let addrs: Vec<_> = gateways.iter().map(addr).collect();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(after)).await;
+            for addr in addrs {
+                node.gateway_dials.record_failure(addr);
+            }
+        });
+    }
+
+    /// #4166: with no connection, a client GET ends with a "not connected"
+    /// error once a dial to every gateway has failed since it started (but not
+    /// before the least search time), instead of waiting out every attempt's
+    /// 60 s and then answering a false NotFound.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_with_unreachable_gateways_fails_fast_as_not_connected() {
+        for (fail_at, ends) in [(3, 14..=17), (40, 40..=42)] {
+            let gateways = [test_gateway(31480), test_gateway(31481)];
+            let (op_manager, rx, _, _guards) = op_manager_with_peers_and_gateways(
+                &format!("get-unreachable-gws-{fail_at}"),
+                0,
+                &gateways,
+            )
+            .await;
+            fail_dials(&op_manager, &gateways, fail_at);
+            let hop = gateways[0].clone();
+            let served = serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |_, _, _| Step {
+                    hop: Some(hop.clone()),
+                    answer: Answer::Never,
+                },
+            );
+            let (outcome, took) = timed_client_get(&op_manager, coded_id()).await;
+            assert!(is_not_connected(&outcome), "got {outcome:?}");
+            assert!(
+                ends.contains(&took.as_secs()),
+                "dials failed at {fail_at} s, GET ended after {took:?}"
+            );
+            assert_eq!(served.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                failure_window(&op_manager),
+                vec![],
+                "giving up blames no hop"
+            );
+            assert_eq!(op_manager.attempt_hop_registry().len(), 0);
+        }
+    }
+
+    /// #4166: the error must not fire on a node that is only slow to connect.
+    /// Each case lacks one part of the evidence, so the GET keeps retrying and
+    /// finds the contract on its second attempt.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_on_a_node_slow_to_connect_keeps_retrying() {
+        for case in [
+            // Both failed, but before the GET: the network may be back, and
+            // the gateways are only waiting out their redial backoff.
+            "failures-predate-the-get",
+            "one-gateway-undialled",
+            // A redial to one of them runs from 10 s on.
+            "redial-running",
+            "connects",
+            // A connection open from 5 s to 8 s, after the failures.
+            "connection-came-and-went",
+            "transient-open",
+            "ring-connected",
+        ] {
+            let gateways = [test_gateway(31482), test_gateway(31483)];
+            let (op_manager, rx, _, _guards) = op_manager_with_peers_and_gateways(
+                &format!("get-slow-{case}"),
+                usize::from(case == "ring-connected"),
+                &gateways,
+            )
+            .await;
+            match case {
+                "failures-predate-the-get" => {
+                    fail_dials(&op_manager, &gateways, 0);
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                "one-gateway-undialled" => fail_dials(&op_manager, &gateways[..1], 3),
+                _ => fail_dials(&op_manager, &gateways, 3),
+            }
+            // Held, so the transient sweep does not expire it (a live
+            // connection is dropped or promoted then, not forgotten).
+            let open = addr(&test_gateway(31484));
+            let connect = move |node: &OpManager| {
+                let connections = &node.ring.connection_manager;
+                assert!(connections.try_register_transient(open, None));
+                connections.hold_transient(open);
+            };
+            if case == "transient-open" {
+                connect(&op_manager);
+            }
+            let node = op_manager.clone();
+            let redialled = addr(&gateways[1]);
+            tokio::spawn(async move {
+                let secs = std::time::Duration::from_secs;
+                match case {
+                    "redial-running" => {
+                        tokio::time::sleep(secs(10)).await;
+                        node.gateway_dials.record_started(redialled);
+                    }
+                    "connects" => {
+                        tokio::time::sleep(secs(12)).await;
+                        node.gateway_dials.reset();
+                    }
+                    "connection-came-and-went" => {
+                        tokio::time::sleep(secs(5)).await;
+                        connect(&node);
+                        tokio::time::sleep(secs(3)).await;
+                        node.ring.connection_manager.drop_transient(open);
+                    }
+                    _ => {}
+                }
+            });
+            let instance_id = coded_id();
+            let hops = gateways.clone();
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |i, msg, _| Step {
+                    hop: Some(hops[i.min(1)].clone()),
+                    answer: if i == 0 {
+                        Answer::Never
+                    } else {
+                        Answer::Reply(found_with_code(msg, instance_id))
+                    },
+                },
+            );
+            let (outcome, took) = timed_client_get(&op_manager, instance_id).await;
+            assert!(
+                matches!(outcome, DriverOutcome::Publish(Ok(_))) && !is_not_found(&outcome),
+                "{case}: got {outcome:?}"
+            );
+            assert!(
+                took >= OPERATION_TTL,
+                "{case}: a full attempt ran: {took:?}"
+            );
+        }
+    }
+
+    /// #4166: a sub-op GET on a cut-off node is not cut short: its caller
+    /// knows only NotFound, so it keeps its full attempts.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sub_op_get_on_a_cut_off_node_keeps_retrying() {
+        // Two, so that there is a second one to try.
+        let gateways = [test_gateway(31488), test_gateway(31490)];
+        let (op_manager, rx, _, _guards) =
+            op_manager_with_peers_and_gateways("get-sub-op-cut-off", 0, &gateways).await;
+        fail_dials(&op_manager, &gateways, 3);
+        let instance_id = coded_id();
+        let hops = gateways.clone();
+        let served = serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| Step {
+                hop: Some(hops[i.min(1)].clone()),
+                answer: if i == 0 {
+                    Answer::Never
+                } else {
+                    Answer::Reply(found_with_code(msg, instance_id))
+                },
+            },
+        );
+        let started = tokio::time::Instant::now();
+        let outcome = drive_sub_op_get(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            instance_id,
+            true,
+            None,
+            false,
+            crate::ring::DemandOrigin::RepairSubOp,
+        )
+        .await;
+        // `Found` or not depends on the store, which is a stub here.
+        assert!(!matches!(outcome, SubOpGetOutcome::Infra(_)));
+        assert!(started.elapsed() >= OPERATION_TTL, "a full attempt ran");
+        assert_eq!(served.load(Ordering::SeqCst), 2, "and a second one");
+    }
+
+    /// #4166: a GET whose attempts all end at once, by a disconnect or with a
+    /// NotFound, leaving the node with no connection, is "not connected", not
+    /// NotFound, even before any gateway redial has failed. Nor does it arm
+    /// the not-found backoff: every repeat searches again.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_that_exhausts_with_no_connection_is_not_connected() {
+        for replies in [false, true] {
+            let gateway = test_gateway(31485);
+            let (op_manager, rx, _, _guards) = op_manager_with_peers_and_gateways(
+                &format!("get-exhausts-cut-off-{replies}"),
+                0,
+                std::slice::from_ref(&gateway),
+            )
+            .await;
+            let instance_id = coded_id();
+            let served = serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |_, msg, _| Step {
+                    hop: Some(gateway.clone()),
+                    answer: if replies {
+                        Answer::Reply(not_found(msg, instance_id))
+                    } else {
+                        Answer::PeerDisconnected
+                    },
+                },
+            );
+            for i in 0..5 {
+                let before = served.load(Ordering::SeqCst);
+                let (outcome, took) = timed_client_get(&op_manager, instance_id).await;
+                assert!(is_not_connected(&outcome), "GET {i}: got {outcome:?}");
+                assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+                assert!(served.load(Ordering::SeqCst) > before, "GET {i} searched");
+            }
+            assert_eq!(op_manager.ring.not_found_backoff().suppressed_total(), 0);
+        }
+    }
+
+    /// #4166: NotFound stays NotFound when there is a connection the answer
+    /// came over (here a transient one to the gateway), and on a node with no
+    /// gateway but itself, which has nobody to connect to.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn client_get_not_found_is_kept_when_connected_or_alone() {
+        for connected in [true, false] {
+            let gateway = test_gateway(31486);
+            let gateways = if connected {
+                vec![gateway.clone()]
+            } else {
+                vec![]
+            };
+            let (op_manager, rx, _, _guards) = op_manager_with_peers_and_gateways(
+                &format!("get-nf-kept-{connected}"),
+                0,
+                &gateways,
+            )
+            .await;
+            if connected {
+                assert!(
+                    op_manager
+                        .ring
+                        .connection_manager
+                        .try_register_transient(addr(&gateway), None)
+                );
+            }
+            let instance_id = coded_id();
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |_, msg, _| Step {
+                    hop: connected.then(|| gateway.clone()),
+                    answer: Answer::Reply(not_found(msg, instance_id)),
+                },
+            );
+            let (outcome, _) = timed_client_get(&op_manager, instance_id).await;
+            assert!(is_not_found(&outcome), "connected={connected}: {outcome:?}");
+        }
+    }
+
+    /// #4166: a GET waiting for a lost peer to come back (#6637) stops waiting
+    /// once the node has no connection and no gateway can be reached.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn lost_route_wait_ends_when_the_node_is_not_connected() {
+        let gateway = test_gateway(31487);
+        let (op_manager, rx, peers, _guards) = op_manager_with_peers_and_gateways(
+            "get-lost-route-cut-off",
+            1,
+            std::slice::from_ref(&gateway),
+        )
+        .await;
+        let host = peers[0].clone();
+        let node = op_manager.clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| {
+                if i > 0 {
+                    return Step {
+                        hop: Some(gateway.clone()),
+                        answer: Answer::PeerDisconnected,
+                    };
+                }
+                assert!(is_request(msg));
+                let (node, host_addr, gw) = (node.clone(), addr(&host), addr(&gateway));
+                tokio::spawn(async move {
+                    tokio::time::sleep(
+                        SILENT_DISCONNECT_AFTER - std::time::Duration::from_millis(1),
+                    )
+                    .await;
+                    let connections = &node.ring.connection_manager;
+                    connections
+                        .prune_alive_connection(host_addr)
+                        .expect("host pruned");
+                    connections.record_close(host_addr, true);
+                    // The redial fails once the GET is already waiting.
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    node.gateway_dials.record_failure(gw);
+                });
+                Step {
+                    hop: Some(host.clone()),
+                    answer: Answer::PeerDisconnectedAfter(SILENT_DISCONNECT_AFTER),
+                }
+            },
+        );
+        let (outcome, took) = timed_client_get(&op_manager, coded_id()).await;
+        assert!(is_not_connected(&outcome), "got {outcome:?}");
+        assert_eq!(
+            op_manager
+                .ring
+                .get_lost_route_wait_metrics()
+                .snapshot()
+                .waits_started,
+            1,
+            "premise: the GET waited for the lost peer"
+        );
+        assert!(
+            took < SILENT_DISCONNECT_AFTER + std::time::Duration::from_secs(20),
+            "ends with the failed redial, not the wait budget: {took:?}"
+        );
+    }
+
+    /// #4166: a GET that gave up on a cut-off node does not then wait for the
+    /// peer it had lost (#6637).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn giving_up_when_not_connected_skips_the_lost_route_wait() {
+        let gateway = test_gateway(31489);
+        let (op_manager, rx, peers, _guards) = op_manager_with_peers_and_gateways(
+            "get-gave-up-no-wait",
+            1,
+            std::slice::from_ref(&gateway),
+        )
+        .await;
+        let host = peers[0].clone();
+        let node = op_manager.clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, _, _| {
+                if i > 0 {
+                    // The redial fails 5 s into the second attempt.
+                    fail_dials(&node, std::slice::from_ref(&gateway), 5);
+                    return Step {
+                        hop: Some(gateway.clone()),
+                        answer: Answer::Never,
+                    };
+                }
+                let (node, host_addr) = (node.clone(), addr(&host));
+                tokio::spawn(async move {
+                    tokio::time::sleep(
+                        SILENT_DISCONNECT_AFTER - std::time::Duration::from_millis(1),
+                    )
+                    .await;
+                    let connections = &node.ring.connection_manager;
+                    connections
+                        .prune_alive_connection(host_addr)
+                        .expect("host pruned");
+                    connections.record_close(host_addr, true);
+                });
+                Step {
+                    hop: Some(host.clone()),
+                    answer: Answer::PeerDisconnectedAfter(SILENT_DISCONNECT_AFTER),
+                }
+            },
+        );
+        let (outcome, took) = timed_client_get(&op_manager, coded_id()).await;
+        assert!(is_not_connected(&outcome), "got {outcome:?}");
+        assert_eq!(
+            op_manager
+                .ring
+                .get_lost_route_wait_metrics()
+                .snapshot()
+                .waits_started,
+            0,
+            "giving up is final"
+        );
+        assert!(
+            took < SILENT_DISCONNECT_AFTER + std::time::Duration::from_secs(20),
+            "{took:?}"
+        );
     }
 
     /// NotFound from the hop the loopback relay really forwarded to, then a
@@ -18535,6 +19115,15 @@ mod route_attempt_driver_tests {
             fill_pos < info_start && fill_pos < emit_pos,
             "fill_router_snapshot must run before both the router_snapshot INFO log and NetEventLog::router_snapshot"
         );
+        // Same emitter, other fields: the contract-handler queue depths and
+        // refusals (#3333) would silently stay `None` without this call.
+        let queue_fill_pos = no_ws
+            .find("crate::contract::fill_queue_router_snapshot(&mutsnapshot);")
+            .expect("emit_router_snapshot_telemetry must fill the contract-handler queue fields");
+        assert!(
+            queue_fill_pos < emit_pos,
+            "fill_queue_router_snapshot must run before NetEventLog::router_snapshot"
+        );
         let info_call = &no_ws[info_start..info_marker];
         for field in [
             "get_lost_route_waits_started_total=?snapshot.get_lost_route_waits_started_total",
@@ -22286,6 +22875,8 @@ mod code_hash_first_get_tests {
             pinned_only: false,
             first_hops: Default::default(),
             lost_route: LostRouteWait::default(),
+            connection_watch: None,
+            not_connected: false,
         };
         let mut assembly = AssemblyOutcome::default();
         let mut failed_header = None;

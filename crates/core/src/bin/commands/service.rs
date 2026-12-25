@@ -1,7 +1,8 @@
 //! System service management for Freenet.
 //!
 //! Supports:
-//! - Linux: systemd user service (default) or system-wide service (--system)
+//! - Linux: systemd user service (default) or system-wide service (--system),
+//!   or a runit service where runit, not systemd, runs the host (#5125)
 //! - macOS: launchd user agent
 //!
 //! # Module layout
@@ -12,18 +13,23 @@
 //! - `single_instance` – macOS wrapper single-instance lock (flock-based)
 //! - `launch_at_login` – macOS Launch at Login, plist helpers, legacy migration
 //! - `cli_symlinks` – macOS first-launch `freenet`/`fdev` PATH symlink setup
+//! - `disable_marker` – where the daemon-disabled marker goes and who writes it
 //! - `wrapper` – process wrapper loop, state machine, log events
 //! - `purge` – data purge, doctor, process-reaping
 //! - `linux` – Linux/systemd service management
+//! - `runit` – Linux/runit service management (Void Linux and others)
 //! - `macos` – macOS/launchd service management
 //! - `windows` – Windows registry/task service management
 
 mod cli_symlinks;
+mod disable_marker;
 mod launch_at_login;
 mod linux;
 mod log_utils;
 mod macos;
 mod purge;
+#[cfg(target_os = "linux")]
+mod runit;
 mod single_instance;
 mod windows;
 pub mod wrapper;
@@ -35,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::report::ReportCommand;
+use disable_marker::MarkerSite;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ServiceCommand {
@@ -101,6 +108,9 @@ pub enum ServiceCommand {
     /// cannot bring the node back on reboot or re-login. The running service is restarted so the
     /// change takes effect straight away: the supervisor stays alive and only
     /// the node stops doing work. Re-enable with `freenet service enable`.
+    ///
+    /// On Linux with `--system` the config directory is that of the account the
+    /// service runs as, so this needs root unless you are that account.
     Disable {
         /// Target the system-wide service instead of the user service
         #[arg(long)]
@@ -150,6 +160,15 @@ pub enum ServiceCommand {
     /// and on Windows shows a system tray icon.
     #[command(hide = true)]
     RunWrapper,
+    /// Internal: write or remove the daemon-disabled marker in a config
+    /// directory. `sudo freenet service disable --system` runs this as the
+    /// service account.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    DisableMarker {
+        action: disable_marker::MarkerAction,
+        config_dir: PathBuf,
+    },
 }
 
 impl ServiceCommand {
@@ -173,9 +192,13 @@ impl ServiceCommand {
         git_commit: &str,
         git_dirty: &str,
         build_timestamp: &str,
+        named_config_dir: Option<PathBuf>,
         build_config_dirs: impl FnOnce() -> Result<Arc<ConfigPaths>>,
     ) -> Result<()> {
-        let config_dirs = if self.needs_config_paths() {
+        let system_marker = self.system_marker_site(named_config_dir.as_deref());
+        // Not for the system service: root's own directories have no part in
+        // it, and building them would create them.
+        let config_dirs = if self.needs_config_paths() && system_marker.is_none() {
             Some(build_config_dirs()?)
         } else {
             None
@@ -187,27 +210,18 @@ impl ServiceCommand {
                 purge,
                 keep_data,
             } => uninstall_service(*system, *purge, *keep_data),
-            ServiceCommand::Status { system } => service_status_reporting(
-                *system,
-                config_dirs
-                    .as_ref()
-                    .expect("Status requires ConfigPaths per needs_config_paths"),
-            ),
+            ServiceCommand::Status { system } => {
+                service_status_reporting(*system, marker_site(system_marker, config_dirs))
+            }
             ServiceCommand::Start { system } => start_service(*system),
             ServiceCommand::Stop { system } => stop_service(*system),
             ServiceCommand::Restart { system } => restart_service(*system),
-            ServiceCommand::Disable { system } => disable_daemon(
-                *system,
-                config_dirs
-                    .as_ref()
-                    .expect("Disable requires ConfigPaths per needs_config_paths"),
-            ),
-            ServiceCommand::Enable { system } => enable_daemon(
-                *system,
-                config_dirs
-                    .as_ref()
-                    .expect("Enable requires ConfigPaths per needs_config_paths"),
-            ),
+            ServiceCommand::Disable { system } => {
+                disable_daemon(*system, &marker_site(system_marker, config_dirs)?)
+            }
+            ServiceCommand::Enable { system } => {
+                enable_daemon(*system, &marker_site(system_marker, config_dirs)?)
+            }
             ServiceCommand::Doctor { system } => service_doctor(*system),
             ServiceCommand::Logs { err } => service_logs(*err),
             ServiceCommand::Report(cmd) => cmd.run(
@@ -219,8 +233,52 @@ impl ServiceCommand {
             ),
             ServiceCommand::UrlHandler(cmd) => cmd.run(),
             ServiceCommand::RunWrapper => run_wrapper(version),
+            #[cfg(target_os = "linux")]
+            ServiceCommand::DisableMarker { action, config_dir } => {
+                disable_marker::run_as_child(*action, config_dir)
+            }
         }
     }
+
+    /// The marker of the system-wide service, if this is a command that acts on
+    /// one (see [`disable_marker`]).
+    #[cfg(target_os = "linux")]
+    fn system_marker_site(&self, named_dir: Option<&Path>) -> Option<Result<MarkerSite>> {
+        #[allow(clippy::wildcard_enum_match_arm)] // no other command has a marker
+        let (system, subcommand) = match self {
+            ServiceCommand::Status { system } => (system, "status"),
+            ServiceCommand::Disable { system } => (system, "disable"),
+            ServiceCommand::Enable { system } => (system, "enable"),
+            _ => return None,
+        };
+        // SAFETY: `geteuid(2)` is always safe and touches no memory.
+        let euid = unsafe { libc::geteuid() };
+        disable_marker::system_marker_site(
+            linux::use_system_mode(*system),
+            named_dir,
+            euid,
+            subcommand,
+            linux::system_service_node,
+        )
+    }
+
+    /// Only Linux has services that run as another account.
+    #[cfg(not(target_os = "linux"))]
+    fn system_marker_site(&self, _named_dir: Option<&Path>) -> Option<Result<MarkerSite>> {
+        None
+    }
+}
+
+/// The marker a status, disable or enable command acts on: the system
+/// service's, else the one in the caller's own config directory.
+fn marker_site(
+    system_marker: Option<Result<MarkerSite>>,
+    config_dirs: Option<Arc<ConfigPaths>>,
+) -> Result<MarkerSite> {
+    system_marker.unwrap_or_else(|| {
+        let config_dirs = config_dirs.expect("ConfigPaths are built per needs_config_paths");
+        Ok(MarkerSite::own(config_dirs.config_dir()))
+    })
 }
 
 // ── Run-wrapper: compiled process wrapper for auto-update + tray icon ──
@@ -321,9 +379,10 @@ pub(super) fn legacy_migration_marker_path() -> Option<PathBuf> {
 /// `/usr/local/bin`). Same reasoning as `legacy_migration_marker_path`: a
 /// user who already onboarded via an older DMG has the first-run marker set
 /// but never got a CLI symlink, so this cannot be gated on onboarding state
-/// either. Its own one-shot marker, so the (possibly password-prompting)
-/// symlink setup runs exactly once per install, whether the user is on their
-/// very first launch or upgrading from a build that predates this feature.
+/// either. Its own one-shot marker, so the symlink setup runs exactly once per
+/// install, whether the user is on their very first launch (the only one that
+/// may ask for a password, #5321) or upgrading from a build that predates this
+/// feature.
 /// See `service::cli_symlinks`.
 #[allow(dead_code)]
 pub(super) fn cli_symlinks_marker_path() -> Option<PathBuf> {
@@ -468,32 +527,27 @@ fn service_doctor(system: bool) -> Result<()> {
 // These are platform-independent: the disable state is a marker file in the
 // config dir (see `super::daemon_control`), honored by `freenet network` itself
 // at startup, so it works the same whether the node is supervised by systemd, a
-// launchd agent, or the tray wrapper. The `system` flag only selects which
-// service to restart so the change takes effect without waiting for a reboot.
+// launchd agent, or the tray wrapper. The `system` flag selects which service to
+// restart so the change takes effect without waiting for a reboot and, on Linux,
+// whose config dir holds the marker (see `disable_marker`).
 
 /// `freenet service disable`: write the persistent disable marker, then restart
 /// the running service so the node drops into its idle state immediately.
-fn disable_daemon(system: bool, config_dirs: &ConfigPaths) -> Result<()> {
-    let config_dir = config_dirs.config_dir();
-    let already = super::daemon_control::write_disabled_marker(&config_dir).with_context(|| {
-        format!(
-            "failed to write daemon-disabled marker in {}",
-            config_dir.display()
-        )
-    })?;
+fn disable_daemon(system: bool, marker: &MarkerSite) -> Result<()> {
+    // An error here must end the command: restarting a node that has no marker
+    // starts it.
+    let already = marker.disable()?;
 
     if already {
         println!("Freenet background daemon was already disabled.");
     } else {
         println!(
             "Freenet background daemon disabled. It will stay stopped across restarts and \
-             reboots until you run `freenet service enable`."
+             reboots until you run `{}`.",
+            marker.enable_command()
         );
     }
-    println!(
-        "Marker: {}",
-        super::daemon_control::disabled_marker_path(&config_dir).display()
-    );
+    println!("Marker: {}", marker.path().display());
 
     // Best-effort: restart the (still-supervised) service so the node re-reads
     // the marker and stops serving now instead of at the next reboot/relaunch.
@@ -518,17 +572,48 @@ fn disable_daemon(system: bool, config_dirs: &ConfigPaths) -> Result<()> {
     Ok(())
 }
 
+/// Remove a daemon-disabled marker an older CLI wrote to the legacy Roaming
+/// config dir on Windows (see `freenet::config::legacy_cli_config_dir`). The
+/// node never read that marker, so it never disabled anything; clearing it
+/// only stops `status` from reporting it. Best-effort: returns the removed
+/// marker's path, if any.
+fn clear_legacy_disabled_marker(legacy_dir: Option<&Path>) -> Option<PathBuf> {
+    let legacy_dir = legacy_dir?;
+    let marker = super::daemon_control::disabled_marker_path(legacy_dir);
+    match super::daemon_control::remove_disabled_marker(legacy_dir) {
+        Ok(true) => Some(marker),
+        Ok(false) => None,
+        Err(e) => {
+            println!(
+                "Note: could not remove the stale disable marker {} ({e}); it has no effect \
+                 and can be deleted by hand.",
+                marker.display()
+            );
+            None
+        }
+    }
+}
+
+/// The legacy-dir disable marker, if one exists while the node's own marker
+/// does not (see [`clear_legacy_disabled_marker`]).
+fn stale_legacy_disabled_marker(config_dir: &Path, legacy_dir: Option<&Path>) -> Option<PathBuf> {
+    let legacy_dir = legacy_dir?;
+    (!super::daemon_control::is_daemon_disabled(config_dir)
+        && super::daemon_control::is_daemon_disabled(legacy_dir))
+    .then(|| super::daemon_control::disabled_marker_path(legacy_dir))
+}
+
 /// `freenet service enable`: remove the disable marker, then restart the service
 /// so the node comes back immediately.
-fn enable_daemon(system: bool, config_dirs: &ConfigPaths) -> Result<()> {
-    let config_dir = config_dirs.config_dir();
-    let was_disabled =
-        super::daemon_control::remove_disabled_marker(&config_dir).with_context(|| {
-            format!(
-                "failed to remove daemon-disabled marker in {}",
-                config_dir.display()
-            )
-        })?;
+fn enable_daemon(system: bool, marker: &MarkerSite) -> Result<()> {
+    let was_disabled = marker.enable()?;
+    let legacy_dir = freenet::config::legacy_cli_config_dir(marker.config_dir());
+    if let Some(stale) = clear_legacy_disabled_marker(legacy_dir.as_deref()) {
+        println!(
+            "Removed a disable marker an older version left at {} (it had no effect).",
+            stale.display()
+        );
+    }
 
     if !was_disabled {
         println!("Freenet background daemon was not disabled; nothing to do.");
@@ -553,17 +638,38 @@ fn enable_daemon(system: bool, config_dirs: &ConfigPaths) -> Result<()> {
 /// `freenet service status`, augmented with the persistent-disable state. When
 /// the daemon is disabled the underlying service may still report "active"
 /// (a supervised-but-idle node), so surface the disable explicitly first.
-fn service_status_reporting(system: bool, config_dirs: &ConfigPaths) -> Result<()> {
-    let config_dir = config_dirs.config_dir();
-    if super::daemon_control::is_daemon_disabled(&config_dir) {
-        println!("Freenet background daemon: DISABLED (via `freenet service disable`).");
-        println!("The node stays idle and will not join the network until you re-enable it:");
-        println!("    freenet service enable");
-        println!(
-            "Marker: {}",
-            super::daemon_control::disabled_marker_path(&config_dir).display()
-        );
-        println!();
+///
+/// Not knowing whether the node is disabled does not stop the status report.
+fn service_status_reporting(system: bool, marker: Result<MarkerSite>) -> Result<()> {
+    let state = marker.and_then(|marker| {
+        let disabled = marker
+            .is_disabled()
+            .with_context(|| format!("could not look for {}", marker.path().display()))?;
+        Ok((marker, disabled))
+    });
+    match state {
+        Err(e) => eprintln!("Note: cannot tell whether the node is disabled: {e:#}"),
+        Ok((marker, true)) => {
+            println!("Freenet background daemon: DISABLED (via `freenet service disable`).");
+            println!("The node stays idle and will not join the network until you re-enable it:");
+            println!("    {}", marker.enable_command());
+            println!("Marker: {}", marker.path().display());
+            println!();
+        }
+        Ok((marker, false)) => {
+            let legacy_dir = freenet::config::legacy_cli_config_dir(marker.config_dir());
+            if let Some(stale) =
+                stale_legacy_disabled_marker(marker.config_dir(), legacy_dir.as_deref())
+            {
+                println!(
+                    "Note: an older version wrote a disable marker to {}, where the node never \
+                     looked, so the daemon is NOT disabled. `freenet service enable` removes it; \
+                     run `freenet service disable` again if you meant to disable it.",
+                    stale.display()
+                );
+                println!();
+            }
+        }
     }
     service_status(system)
 }
@@ -572,8 +678,8 @@ fn run_wrapper(version: &str) -> Result<()> {
 }
 
 /// Public wrapper for use by the `uninstall` command.
-pub fn purge_data(system_mode: bool) -> Result<()> {
-    purge::purge_data(system_mode)
+pub fn purge_data(home_override: Option<&std::path::Path>) -> Result<()> {
+    purge::purge_data(home_override)
 }
 
 // Re-exports for the `update` command and other callers outside this module.
@@ -586,11 +692,9 @@ pub use linux::generate_system_service_file;
 #[cfg(target_os = "linux")]
 pub use linux::generate_user_service_file;
 #[cfg(target_os = "linux")]
-pub use linux::stop_and_remove_service;
-#[cfg(target_os = "linux")]
 pub(crate) use linux::{
     SYSTEM_UNIT_FILE_MODE, copy_regular_file_nofollow, ensure_regular_file_readable_for_euid,
-    system_service_user_account, use_system_mode, write_regular_file_nofollow,
+    resolve_and_remove_service, write_regular_file_nofollow,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::{
@@ -713,31 +817,114 @@ mod tests {
         );
     }
 
-    /// Regression guard for the ordering invariant the single-instance
-    /// guard depends on: `acquire_wrapper_single_instance_lock` MUST run
-    /// before `kill_stale_freenet_processes` in `run_wrapper` (#5132) — a
-    /// second wrapper has to detect the first one is still alive BEFORE
-    /// force-killing what it (wrongly) assumes are only stale orphans. This
-    /// is a call-order invariant inside one function, not something a
-    /// behavioral unit test can exercise, so pin it textually — mirrors the
-    /// `windows_first_run_wiring_is_present` source-scrape pattern above and
-    /// runs on every platform even though the guarded code is
-    /// macOS/Windows-only.
+    /// Extract the body of a top-level function from `signature` to its
+    /// matching closing `}`, skipping string and char literals, per `AGENTS.md`
+    /// source-scrape hygiene.
+    fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing function signature: {signature}"));
+        let after_sig = &src[start..];
+        let open_rel = after_sig
+            .find('{')
+            .unwrap_or_else(|| panic!("missing opening brace for: {signature}"));
+        let bytes = after_sig.as_bytes();
+        let slice = &bytes[open_rel..];
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escape = false;
+        let mut i = 0usize;
+        while i < slice.len() {
+            let b = slice[i];
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            // Skip char literals like `'"'`, `'{'`, `'}'`, `'\''` (without
+            // confusing Rust lifetime tokens like `'a`).
+            if b == b'\'' {
+                if i + 3 < slice.len() && slice[i + 1] == b'\\' && slice[i + 3] == b'\'' {
+                    i += 4;
+                    continue;
+                }
+                if i + 2 < slice.len() && slice[i + 2] == b'\'' {
+                    i += 3;
+                    continue;
+                }
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &after_sig[..open_rel + i + 1];
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        panic!("unterminated function body for: {signature}");
+    }
+
+    /// Regression pin for the ordering invariant the single-instance guard
+    /// depends on (#5132, #6097): `acquire_wrapper_single_instance_lock` MUST
+    /// run before `run_wrapper_loop` (and its startup `kill_stale_freenet_processes`),
+    /// and `drain_pre_spawn_tray_actions` must honor any buffered Quit/Stop click
+    /// before marking `WrapperStatus::Running` and spawning the node. Mirrors
+    /// `windows_first_run_wiring_is_present` and runs on every platform.
     #[test]
     fn wrapper_lock_is_acquired_before_killing_stale_processes() {
         let wrapper = include_str!("service/wrapper.rs");
-        let acquire_pos = wrapper
+        let run_wrapper_body = fn_body(wrapper, "pub(super) fn run_wrapper(");
+        let acquire_pos = run_wrapper_body
             .find("acquire_wrapper_single_instance_lock()")
             .expect("run_wrapper must call acquire_wrapper_single_instance_lock");
-        let kill_pos = wrapper
-            .find("kill_stale_freenet_processes(&log_dir)")
-            .expect("run_wrapper must call kill_stale_freenet_processes");
+        let loop_call_pos = run_wrapper_body
+            .find("run_wrapper_loop(")
+            .expect("run_wrapper must invoke run_wrapper_loop");
         assert!(
-            acquire_pos < kill_pos,
+            acquire_pos < loop_call_pos,
             "acquire_wrapper_single_instance_lock must run BEFORE \
-             kill_stale_freenet_processes in run_wrapper, or a second wrapper \
-             can kill the first wrapper's live backend before the guard has a \
-             chance to detect it and exit"
+             run_wrapper_loop (and its startup kill_stale_freenet_processes) in \
+             run_wrapper, or a second wrapper can kill the first wrapper's live \
+             backend before the guard has a chance to detect it and exit"
+        );
+        assert!(
+            !run_wrapper_body.contains("kill_stale_freenet_processes("),
+            "startup kill_stale_freenet_processes must run inside run_wrapper_loop \
+             (after the single-instance lock and on the Quit-interruptible background thread)"
+        );
+        let loop_body = fn_body(wrapper, "fn run_wrapper_loop(");
+        let loop_kill_pos = loop_body
+            .find("kill_stale_freenet_processes(log_dir,")
+            .expect("run_wrapper_loop must call kill_stale_freenet_processes");
+        let loop_main_pos = loop_body
+            .find("loop {")
+            .expect("run_wrapper_loop must contain its main supervisor loop");
+        assert!(
+            loop_kill_pos < loop_main_pos,
+            "startup kill_stale_freenet_processes must run at the start of \
+             run_wrapper_loop before the first node spawn"
+        );
+        let main_loop = &loop_body[loop_main_pos..];
+        let drain_pos = main_loop
+            .find("drain_pre_spawn_tray_actions(")
+            .expect("run_wrapper_loop main loop must drain pre-spawn tray actions");
+        let running_pos = main_loop
+            .find("WrapperStatus::Running")
+            .expect("run_wrapper_loop main loop must notify WrapperStatus::Running");
+        assert!(
+            drain_pos < running_pos,
+            "drain_pre_spawn_tray_actions must run before WrapperStatus::Running and node spawn"
         );
     }
 
@@ -2045,7 +2232,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn test_macos_wrapper_script_generation() {
         let binary_path = PathBuf::from("/usr/local/bin/freenet");
         let script = generate_wrapper_script(&binary_path);
@@ -2067,13 +2254,18 @@ mod tests {
             "regression: wrapper must not use the legacy LOG file variable (#4251)"
         );
 
-        // Regression for #3301: startup stale-process cleanup, scoped to current user
+        // Regression for #3301 + #6097: startup orphan cleanup via verified
+        // PPID==1 / comm-checked reap_orphan_nodes (scoped to current user, no broad pkill -f)
         assert!(
-            script.contains("pkill -f -u \"$(id -u)\" \"freenet network\""),
-            "wrapper must kill stale processes on startup, scoped to current user"
+            script.contains("if reap_orphan_nodes; then"),
+            "wrapper must reap orphaned freenet processes on startup via reap_orphan_nodes"
         );
         assert!(
-            script.contains("sleep 2"),
+            !script.contains("pkill -f"),
+            "wrapper must not use broad pkill -f (#6097)"
+        );
+        assert!(
+            script.contains("on startup\"\n    sleep_interruptible 2\n"),
             "wrapper must wait after startup kill to let the OS release the port"
         );
 
@@ -2122,7 +2314,7 @@ mod tests {
     /// not restart and poll GitHub forever. Mirrors the in-process run-wrapper's
     /// WRAPPER_MAX_CONSECUTIVE_FAILURES cap.
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn test_macos_wrapper_caps_consecutive_failures() {
         let binary_path = PathBuf::from("/usr/local/bin/freenet");
         let script = generate_wrapper_script(&binary_path);
@@ -2155,10 +2347,12 @@ mod tests {
         );
         // The cap must sit above the crash-loop rollback threshold so rollback
         // always fires first.
-        assert!(
-            super::super::rollback::ROLLBACK_CRASH_THRESHOLD < 50,
-            "wrapper cap must exceed the rollback crash threshold"
-        );
+        const {
+            assert!(
+                super::super::rollback::ROLLBACK_CRASH_THRESHOLD < 50,
+                "wrapper cap must exceed the rollback crash threshold"
+            );
+        }
         // The cap must target a tight crash LOOP, not occasional crashes: a child
         // that ran healthily long enough resets the streak so it never
         // accumulates to the cap over a long lifetime.
@@ -2195,106 +2389,106 @@ mod tests {
     /// relaunching, while still deferring to a genuine current-version
     /// instance.
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn test_macos_wrapper_exit43_self_heals_stale_orphan() {
         let binary_path = PathBuf::from("/usr/local/bin/freenet");
-        let script = generate_wrapper_script(&binary_path);
+        let script = macos::generate_wrapper_script(&binary_path);
 
-        // The exit-43 branch must invoke the self-heal routine BEFORE the
-        // polite `exit 0`. Without the fix the branch was just a log + exit 0.
+        // #5577: Exit-43 must unify onto version-blind `reap_orphan_nodes`
+        // rather than version-gating with `heal_stale_orphan_or_defer` /
+        // `ondisk_version` (which spared same-version PPID==1 orphans and
+        // caused launchd to exit 0 and stop supervising the node).
         assert!(
-            script.contains("heal_stale_orphan_or_defer"),
-            "exit-43 path must call the stale-orphan self-heal routine"
+            script.contains("reap_orphan_nodes"),
+            "exit-43 path must call version-blind reap_orphan_nodes"
+        );
+        assert!(
+            !script.contains("heal_stale_orphan_or_defer")
+                && !script.contains("ondisk_version")
+                && !script.contains("version_line"),
+            "version-gating exit-43 helpers must be removed (#5577)"
         );
 
-        // It must detect the port holder. We reuse the existing user-scoped
-        // `freenet network` detection rather than needing the port plumbed in.
+        // It must detect the port holder (both standalone `freenet` and
+        // `.app` bundle `freenet-bin` installs, #6097).
         assert!(
             script.contains("holder_pids")
-                && script.contains("pgrep -f -u \"$(id -u)\" \"freenet network\""),
-            "self-heal must enumerate the port holder process(es)"
+                && script.contains(
+                    "pgrep -f -u \"$(id -u)\" '(^|/)freenet(-bin)? network($|[[:space:]])'"
+                ),
+            "reap_orphan_nodes must enumerate the port holder process(es)"
         );
 
-        // It must compare versions: query the holder binary's --version and
-        // the on-disk binary's --version, matching the `Freenet version:` line.
+        // #5577: Direct LaunchAgent jobs have PPID==1 by construction; guard
+        // against reaping them via `launchctl list`.
         assert!(
-            script.contains("--version") && script.contains("Freenet version:"),
-            "self-heal must compare holder vs on-disk `Freenet version:` lines"
-        );
-        assert!(
-            script.contains("ondisk_version"),
-            "self-heal must compute the on-disk binary version for comparison"
+            script.contains("is_direct_launchd_job_in_snapshot")
+                && script.contains("launchctl list"),
+            "macOS orphan reaper must guard direct LaunchAgent jobs via launchctl list (#5577)"
         );
 
-        // MUST-FIX #3: the kill is gated on the holder being an init-adopted
-        // ORPHAN (PPID==1). A user-run `freenet network` (PPID!=1) is never
-        // killed even on a version mismatch. The decision is `[ "$ppid" = "1" ]
-        // && { mismatch || no-holder-version }`, so PPID==1 is a REQUIRED
-        // conjunct, not a mere fallback.
-        assert!(
-            script.contains("[ \"$ppid\" = \"1\" ] && {"),
-            "self-heal must REQUIRE PPID==1 (orphan) before killing, not just as a fallback"
-        );
-
-        // MUST-FIX #4: an unreadable on-disk version ($ondisk empty) must NOT
-        // make every holder look mismatched. version_mismatch is only set when
-        // ondisk is non-empty AND holder_ver is non-empty AND they differ.
+        // #5577: SIGTERM drain grace must be 45s (matching systemd
+        // TimeoutStopSec=45 and default_shutdown_drain_secs()=30s + headroom).
         assert!(
             script.contains(
-                "[ -n \"$ondisk\" ] && [ -n \"$holder_ver\" ] && [ \"$holder_ver\" != \"$ondisk\" ]"
+                "ORPHAN_REAP_SIGTERM_GRACE_SECS=\"${ORPHAN_REAP_SIGTERM_GRACE_SECS:-45}\""
             ),
-            "version-mismatch kill signal must require a readable on-disk version (#4 guard)"
+            "macOS orphan reaper must default SIGTERM grace to 45s while allowing env override (#5577)"
+        );
+        assert!(
+            script.contains("STOP_REQUESTED") && script.contains("WRAPPER_CHILD_PID=\"\""),
+            "macOS wrapper must clear WRAPPER_CHILD_PID after wait and abort reap/loop on SIGTERM (#5577)"
         );
 
-        // Escalation: SIGTERM, wait, then SIGKILL (the incident's orphan
-        // ignored SIGTERM for >11s and needed -9).
+        // Escalation: SIGTERM, poll, then SIGKILL.
         assert!(
             script.contains("kill -TERM") && script.contains("kill -KILL"),
-            "self-heal must escalate SIGTERM -> SIGKILL"
+            "reap_orphan_nodes must escalate SIGTERM -> SIGKILL"
         );
         assert!(
             script.contains("kill -0"),
-            "self-heal must poll for liveness between SIGTERM and SIGKILL"
+            "reap_orphan_nodes must poll for liveness between SIGTERM and SIGKILL"
         );
 
-        // On a detected stale orphan it must RELAUNCH (continue), not exit 0.
-        assert!(
-            script.contains("if heal_stale_orphan_or_defer; then"),
-            "exit-43 path must branch on the self-heal result"
-        );
+        // Exit-43 branch must bound reap retries with MAX_PORT_CONFLICT_KILLS,
+        // back off + call give_up_if_failing if exit 43 persists, and still
+        // defer cleanly (`exit 0`) when no eligible orphan exists.
         let exit43_idx = script
             .find("EXIT_CODE -eq 43")
             .expect("exit-43 branch must exist");
-        let exit43_block = &script[exit43_idx..];
+        let port_in_use_idx = script[exit43_idx..]
+            .find("EXIT_CODE -eq 47")
+            .expect("port-in-use branch must follow exit-43");
+        let exit43_block = &script[exit43_idx..exit43_idx + port_in_use_idx];
+        assert!(
+            exit43_block.contains("reap_orphan_nodes")
+                && exit43_block.contains("MAX_PORT_CONFLICT_KILLS")
+                && exit43_block.contains("give_up_if_failing"),
+            "exit-43 branch must call reap_orphan_nodes bounded by MAX_PORT_CONFLICT_KILLS and give_up_if_failing"
+        );
         let continue_idx = exit43_block
             .find("continue")
-            .expect("exit-43 path must relaunch (continue) on a killed stale orphan");
-        let exit0_idx = exit43_block
-            .find("exit 0")
-            .expect("exit-43 path must still defer (exit 0) for a current-version instance");
+            .expect("exit-43 path must relaunch (continue) after reaping an orphan");
+        // The earlier `exit 0` is the stop-requested abort; check the deferral one.
+        let defer_idx = exit43_block
+            .find("Another supervised or user-run instance")
+            .expect("exit-43 path must still defer for a supervised or user-run instance");
+        let exit0_idx = defer_idx
+            + exit43_block[defer_idx..]
+                .find("exit 0")
+                .expect("the deferral must exit 0");
         assert!(
             continue_idx < exit0_idx,
             "relaunch (continue) must come before the polite exit 0 in the exit-43 branch"
         );
 
-        // Negative assertion (polite path preserved): a current-version holder,
-        // a user-supervised holder, or one whose version can't be determined
-        // still defers. The routine logs a defer and the branch falls through
-        // to `exit 0`.
-        assert!(
-            script.contains("deferring to port holder PID"),
-            "a current-version / user-supervised holder must still be deferred to (polite path preserved)"
-        );
-
-        // The own-child guard prevents mistaking our just-exited child for an
-        // orphan: the wrapper tracks WRAPPER_CHILD_PID and skips it.
+        // Own-child exclusion guard preserved.
         assert!(
             script.contains("WRAPPER_CHILD_PID"),
-            "self-heal must skip the wrapper's own child to avoid false positives"
+            "reap_orphan_nodes must skip the wrapper's own child to avoid false positives"
         );
 
         // Load-bearing: the generated script must be syntactically valid bash.
-        // If our heredoc escaping is wrong this catches it.
         let tmp = tempfile::tempdir().unwrap();
         let script_path = tmp.path().join("wrapper.sh");
         std::fs::write(&script_path, &script).unwrap();
@@ -2515,27 +2709,26 @@ mod tests {
         }
     }
 
-    /// Behavioral regression for the exit-43 self-heal DECISION (#3967). The
-    /// render/`sh -n` tests prove the script PARSES; this proves it DECIDES
-    /// correctly. We extract the heal routine from the generated wrapper, point
-    /// it at a REAL on-disk fake binary (so `ondisk_version` is non-empty), and
-    /// shim `pgrep`/`ps`/`kill`/`readlink`/`timeout` plus a separate holder
-    /// binary via PATH. Cases:
-    ///   (a) version-mismatched PPID==1 orphan      -> KILLED (relaunch),
-    ///   (b) same-version PPID==1 holder            -> DEFERRED (polite path),
-    ///   (c) version-mismatched but PPID!=1 holder  -> DEFERRED (MUST-FIX #3:
-    ///       never SIGKILL a hand-run / supervised node),
-    ///   (d) version-mismatched orphan but UNREADABLE on-disk version
-    ///       -> DEFERRED (MUST-FIX #4: don't cull a healthy node mid-update),
-    ///   (e) the holder pid == our own child       -> SKIPPED / DEFERRED.
-    ///
-    /// macOS-only because it extracts the heal helpers from the macOS wrapper
-    /// (`generate_wrapper_script`); the systemd inline path is covered by the
-    /// render + `sh -n` test above.
+    /// Behavioral regression for the macOS orphan-reap DECISION (#3967, #5577).
+    /// Extracts the rendered helper functions directly from
+    /// `macos::generate_wrapper_script` and executes `reap_orphan_nodes` with
+    /// shimmed `pgrep`/`ps`/`id`/`launchctl`/`sleep`/`kill`. Runs on every
+    /// Unix host (`#[cfg(unix)]`), matching Linux's
+    /// `test_systemd_execstartpre_kills_same_version_orphan`:
+    ///   (a) old-version PPID==1 orphan (not in `launchctl list`)     -> REAPED,
+    ///   (b) SAME-version PPID==1 orphan (not in `launchctl list`)    -> REAPED (#5577),
+    ///   (c) direct LaunchAgent (PPID==1 AND in `launchctl list`)     -> SPARED (#5577),
+    ///   (d) `launchctl list` fails (non-zero exit)                   -> SPARED (fail-safe),
+    ///   (e) user-parented (PPID!=1) holder                           -> SPARED,
+    ///   (f) holder PID == WRAPPER_CHILD_PID                          -> SPARED,
+    ///   (g) install path containing a space                          -> REAPED,
+    ///   (h) non-freenet comm (`/bin/sh`)                             -> SPARED,
+    ///   (i) PID reused (`lstart` changes after SIGTERM)              -> TERM only, no KILL,
+    ///   (j) custom instance flag (`--ws-api-port 7510`)              -> SPARED,
+    ///   (k) victim ignoring SIGTERM waits 45s before SIGKILL         -> 45 sleep-1 ticks.
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn test_exit43_heal_decision_behavior() {
-        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -2545,70 +2738,66 @@ mod tests {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
 
-        // Real on-disk binary baked into the wrapper. Prints a FIXED version.
-        // Its readability is toggled per-case via the ONDISK_READABLE env that
-        // the script consults (see wrapper-version override below); when the
-        // file itself is non-executable, ondisk_version() returns empty.
         let ondisk_bin = dir.join("freenet");
-        std::fs::write(
-            &ondisk_bin,
-            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo \"Freenet version: 1.0.0 (current)\"\nexit 0\n",
-        )
-        .unwrap();
+        std::fs::write(&ondisk_bin, "#!/bin/sh\nexit 0\n").unwrap();
         chmod_x(&ondisk_bin);
 
-        // Holder binary: a DIFFERENT path whose version is env-controlled, so
-        // we can drive match vs mismatch independently of the on-disk binary.
-        let holder_bin = dir.join("holder-freenet");
-        std::fs::write(
-            &holder_bin,
-            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo \"Freenet version: ${HOLDER_VER}\"\nexit 0\n",
-        )
-        .unwrap();
+        let holder_dir = dir.join("holder");
+        std::fs::create_dir(&holder_dir).unwrap();
+        let holder_bin = holder_dir.join("freenet");
+        std::fs::write(&holder_bin, "#!/bin/sh\nexit 0\n").unwrap();
         chmod_x(&holder_bin);
 
-        // Extract the heal helpers from the REAL generated wrapper so the test
-        // exercises rendered logic, not a copy. The wrapper bakes in the
-        // on-disk binary path, so ondisk_version() points at `ondisk_bin`.
-        let wrapper = generate_wrapper_script(&ondisk_bin);
+        let wrapper = macos::generate_wrapper_script(&ondisk_bin);
         let start = wrapper
-            .find("version_line() {")
-            .expect("wrapper must define version_line");
+            .find("holder_pids() {")
+            .expect("wrapper must define holder_pids");
         let end_marker = "# Kill any stale freenet network processes before starting.";
         let end = wrapper.find(end_marker).expect("wrapper layout changed");
         let helpers = &wrapper[start..end];
 
-        // `kill` and `sleep` are shell builtins, so a PATH shim wouldn't be
-        // consulted. Override them as shell FUNCTIONS (functions beat builtins)
-        // so we can observe the kill and skip the real up-to-12s wait. `kill`
-        // records SIGTERM/SIGKILL to a marker; `kill -0` reports the holder
-        // alive until that marker exists (so the TERM->poll->KILL loop ends).
         let killed_marker = dir.join("killed");
+        let term_marker = dir.join("term_sent");
+        let sigkill_marker = dir.join("kill_sent");
+        let sleeps_log = dir.join("sleeps.log");
         let harness = format!(
             r#"#!/bin/sh
+HOME="{home}"
 log_event() {{ :; }}
-sleep() {{ :; }}
+sleep() {{ echo "$1" >> "{sleeps_log}"; }}
 kill() {{
   sig=""
   case "$1" in -*) sig="$1"; shift;; esac
   case "$sig" in
     -0) [ -f "{marker}" ] && return 1; return 0;;
-    -TERM|-15|-KILL|-9) : > "{marker}"; return 0;;
+    -TERM|-15)
+      : > "{term_marker}"
+      if [ "${{IGNORE_TERM:-0}}" != "1" ]; then
+        : > "{marker}"
+      fi
+      return 0;;
+    -KILL|-9)
+      : > "{sigkill_marker}"
+      : > "{marker}"
+      return 0;;
     *) return 0;;
   esac
 }}
 WRAPPER_CHILD_PID=999999
 {helpers}
-heal_stale_orphan_or_defer
+reap_orphan_nodes
 echo "RC=$?"
 "#,
-            marker = killed_marker.display()
+            home = dir.display(),
+            sleeps_log = sleeps_log.display(),
+            marker = killed_marker.display(),
+            term_marker = term_marker.display(),
+            sigkill_marker = sigkill_marker.display(),
         );
         let harness_path = dir.join("harness.sh");
         std::fs::write(&harness_path, harness).unwrap();
         chmod_x(&harness_path);
 
-        // PATH shims. Holder pid fixed at 4242 (unless overridden by PGREP_PID).
         let bin = dir.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let write_shim = |name: &str, body: String| {
@@ -2617,134 +2806,186 @@ echo "RC=$?"
             chmod_x(&p);
         };
 
-        // pgrep: emit the holder pid (env-overridable to test self-exclusion).
+        write_shim("id", "echo 501\n".to_string());
         write_shim("pgrep", "echo \"${PGREP_PID:-4242}\"\n".to_string());
-        // ps: -o ppid= -> $HOLDER_PPID ; -o command=/comm= -> the holder's full
-        // argv, which (like the real wrapper) is `<binary> network`. The
-        // $HOLDER_BIN env lets a case drive a spaced install path so the
-        // holder_exe sed-strip (not awk whitespace-split) is exercised. We emit
-        // the ` network` suffix so the strip has something to remove, mirroring
-        // production argv.
         write_shim(
-            "ps",
-            "for a in \"$@\"; do case \"$a\" in \
-             ppid=) echo \"$HOLDER_PPID\"; exit 0;; \
-             command=|comm=) echo \"$HOLDER_BIN network\"; exit 0;; esac; done\nexit 0\n"
-                .to_string(),
-        );
-        // readlink -f: map any /proc/PID/exe to the holder binary; passthrough.
-        write_shim(
-            "readlink",
+            "launchctl",
             format!(
-                "last=\"\"; for a in \"$@\"; do last=\"$a\"; done; \
-                 case \"$last\" in */proc/*/exe) echo \"{}\";; *) echo \"$last\";; esac\n",
-                holder_bin.display()
+                "if [ \"${{LAUNCHCTL_FAIL:-0}}\" = \"1\" ]; then exit 1; fi\n\
+                 if [ -f \"{term_marker}\" ] && [ \"${{LAUNCHCTL_FAIL_AFTER_TERM:-0}}\" = \"1\" ]; then exit 1; fi\n\
+                 if [ \"${{LAUNCHCTL_EMPTY:-0}}\" = \"1\" ]; then exit 0; fi\n\
+                 printf 'PID\\tStatus\\tLabel\\n'\n\
+                 if [ -n \"${{LAUNCHD_PID:-}}\" ]; then printf '%s\\t0\\tcom.user.custom-freenet\\n' \"$LAUNCHD_PID\"; fi\n\
+                 if [ -f \"{term_marker}\" ] && [ -n \"${{LAUNCHD_PID_AFTER_TERM:-}}\" ]; then printf '%s\\t0\\tcom.user.custom-freenet\\n' \"$LAUNCHD_PID_AFTER_TERM\"; fi\n\
+                 exit 0\n",
+                term_marker = term_marker.display(),
             ),
         );
-        // timeout: drop the leading duration arg and exec the rest.
+        write_shim(
+            "ps",
+            format!(
+                "for a in \"$@\"; do case \"$a\" in \
+                 uid=) echo 501; exit 0;; \
+                 ppid=) echo \"$HOLDER_PPID\"; exit 0;; \
+                 stat=) echo \"S\"; exit 0;; \
+                 lstart=) if [ -f \"{term_marker}\" ] && [ -n \"${{LSTART_AFTER_TERM:-}}\" ]; then echo \"$LSTART_AFTER_TERM\"; else echo \"Mon Dec 21 12:00:00 2026\"; fi; exit 0;; \
+                 comm=) echo \"${{HOLDER_COMM:-$HOLDER_BIN}}\"; exit 0;; \
+                 command=) echo \"$HOLDER_BIN network${{HOLDER_EXTRA_ARGS:+ $HOLDER_EXTRA_ARGS}}\"; exit 0;; esac; done\nexit 0\n",
+                term_marker = term_marker.display(),
+            ),
+        );
         write_shim("timeout", "shift\nexec \"$@\"\n".to_string());
 
         let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-
-        // Returns (stdout, holder_was_killed). `holder_bin_override` lets a case
-        // point the holder at a DIFFERENT (e.g. space-containing) install path
-        // so we exercise `holder_exe`'s suffix-strip; defaults to `holder_bin`.
         let default_holder_bin = holder_bin.display().to_string();
-        let run = |holder_ver: &str,
-                   holder_ppid: &str,
-                   pgrep_pid: Option<&str>,
-                   holder_bin_override: Option<&str>|
-         -> (String, bool) {
+        let ondisk_bin_str = ondisk_bin.display().to_string();
+
+        let reset_markers = || {
             std::fs::remove_file(&killed_marker).ok();
+            std::fs::remove_file(&term_marker).ok();
+            std::fs::remove_file(&sigkill_marker).ok();
+            std::fs::remove_file(&sleeps_log).ok();
+        };
+
+        let run_case = |envs: &[(&str, &str)]| -> String {
+            reset_markers();
             let mut cmd = std::process::Command::new("sh");
             cmd.arg(&harness_path)
                 .env("PATH", &path_env)
-                .env("HOLDER_VER", holder_ver)
-                .env("HOLDER_PPID", holder_ppid)
-                .env(
-                    "HOLDER_BIN",
-                    holder_bin_override.unwrap_or(&default_holder_bin),
-                );
-            if let Some(p) = pgrep_pid {
-                cmd.env("PGREP_PID", p);
+                .env("HOLDER_PPID", "1")
+                .env("HOLDER_BIN", &default_holder_bin);
+            for &(k, v) in envs {
+                cmd.env(k, v);
             }
-            let out = cmd.output().expect("failed to run heal harness");
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            (stdout, killed_marker.exists())
+            let out = cmd.output().expect("failed to run reap harness");
+            String::from_utf8_lossy(&out.stdout).to_string()
         };
 
-        // (a) orphan (PPID==1) on an OLD version vs the current on-disk 1.0.0.
-        // NOTE: holder_bin is a DIFFERENT path from the on-disk binary, so this
-        // also locks the round-2 RE-REVIEW invariant: a holder whose resolved
-        // exe path differs from the unit's on-disk binary is STILL a kill target
-        // when it is an old-version PPID==1 orphan (the systemd exe==bin anchor
-        // wrongly skipped exactly this case).
-        let (out_a, killed_a) = run("0.9.0 (old)", "1", None, None);
+        // (a) Different-binary PPID==1 orphan -> REAPED (RC=0).
+        let out_a = run_case(&[]);
         assert!(
-            out_a.contains("RC=0") && killed_a,
-            "version-mismatched PPID==1 orphan must be KILLED + relaunch (RC=0), got: {out_a}"
+            out_a.contains("RC=0") && killed_marker.exists(),
+            "PPID==1 orphan must be REAPED (RC=0), got: {out_a}"
         );
 
-        // (b) orphan (PPID==1) running the SAME current version -> defer.
-        let (out_b, killed_b) = run("1.0.0 (current)", "1", None, None);
+        // (b) SAME-binary / same-version PPID==1 orphan (not in launchctl list)
+        // -> REAPED (RC=0), matching Linux `test_systemd_execstartpre_kills_same_version_orphan` (#5577).
+        let out_b = run_case(&[("HOLDER_BIN", &ondisk_bin_str)]);
         assert!(
-            out_b.contains("RC=1") && !killed_b,
-            "same-version holder must be DEFERRED, not killed (polite path), got: {out_b}"
+            out_b.contains("RC=0") && killed_marker.exists(),
+            "same-version PPID==1 orphan must be REAPED (#5577), got: {out_b}"
         );
 
-        // (c) MUST-FIX #3: version-mismatched but USER-parented (PPID!=1) -> defer.
-        let (out_c, killed_c) = run("0.9.0 (old)", "4321", None, None);
+        // (c) Direct LaunchAgent (PPID==1 AND listed in `launchctl list`) -> SPARED (RC=1).
+        let out_c = run_case(&[("LAUNCHD_PID", "4242")]);
         assert!(
-            out_c.contains("RC=1") && !killed_c,
-            "version-mismatched but user-parented (PPID!=1) holder must be DEFERRED (#3967 MUST-FIX 3), got: {out_c}"
+            out_c.contains("RC=1") && !term_marker.exists() && !sigkill_marker.exists(),
+            "direct LaunchAgent in launchctl list must be SPARED (#5577), got: {out_c}"
         );
 
-        // (d) MUST-FIX #4: same mismatch + orphan, but on-disk version UNREADABLE.
-        // Make the baked-in binary non-executable so ondisk_version() is empty;
-        // the mismatch signal must then be suppressed and a readable holder
-        // deferred to (don't cull a healthy node mid-update).
-        std::fs::set_permissions(&ondisk_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let (out_d, killed_d) = run("0.9.0 (old)", "1", None, None);
+        // (d) `launchctl list` failure -> fail-safe SPARED with RC=2 so exit 43
+        // backs off instead of permanently exiting 0 (#5577).
+        let out_d = run_case(&[("LAUNCHCTL_FAIL", "1")]);
         assert!(
-            out_d.contains("RC=1") && !killed_d,
-            "unreadable on-disk version must suppress the mismatch kill signal (#3967 MUST-FIX 4), got: {out_d}"
-        );
-        chmod_x(&ondisk_bin); // restore
-
-        // (e) self-exclusion: the only holder pid IS our own child -> skip/defer.
-        let (out_e, killed_e) = run("0.9.0 (old)", "1", Some("999999"), None);
-        assert!(
-            out_e.contains("RC=1") && !killed_e,
-            "the routine must never target its own child PID (#3967), got: {out_e}"
+            out_d.contains("RC=2") && !term_marker.exists() && !sigkill_marker.exists(),
+            "failing launchctl list must fail safe (RC=2) and SPARE candidate (#5577), got: {out_d}"
         );
 
-        // (f) NIT 2 regression: an install path that contains a SPACE must still
-        // resolve cleanly so version comparison works. `holder_exe` strips the
-        // trailing ` network` argv rather than awk-splitting on whitespace; the
-        // old `awk '{print $1}'` would have truncated this to `/Some` and made
-        // the holder version unreadable. We place a real old-version binary at a
-        // spaced path and assert the orphan is still KILLED (its version is read
-        // and seen to differ), proving the path was recovered intact.
+        // (d2) `launchctl list` exits 0 with empty/headerless stdout -> fail-closed RC=2.
+        let out_d2 = run_case(&[("LAUNCHCTL_EMPTY", "1")]);
+        assert!(
+            out_d2.contains("RC=2") && !term_marker.exists() && !sigkill_marker.exists(),
+            "empty headerless launchctl list output must fail closed (RC=2), got: {out_d2}"
+        );
+
+        // (e) User-parented (PPID!=1) holder -> SPARED (RC=1).
+        let out_e = run_case(&[("HOLDER_PPID", "4321")]);
+        assert!(
+            out_e.contains("RC=1") && !killed_marker.exists(),
+            "user-parented (PPID!=1) holder must be SPARED, got: {out_e}"
+        );
+
+        // (f) Self-exclusion: holder PID == WRAPPER_CHILD_PID -> SPARED (RC=1).
+        let out_f = run_case(&[("PGREP_PID", "999999")]);
+        assert!(
+            out_f.contains("RC=1") && !killed_marker.exists(),
+            "own child PID must be SPARED, got: {out_f}"
+        );
+
+        // (g) Space-containing install path -> REAPED (RC=0).
         let spaced_dir = dir.join("Some User").join("bin");
         std::fs::create_dir_all(&spaced_dir).unwrap();
         let spaced_holder = spaced_dir.join("freenet");
-        std::fs::write(
-            &spaced_holder,
-            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo \"Freenet version: 0.9.0 (old)\"\nexit 0\n",
-        )
-        .unwrap();
+        std::fs::write(&spaced_holder, "#!/bin/sh\nexit 0\n").unwrap();
         chmod_x(&spaced_holder);
-        let (out_f, killed_f) = run(
-            "ignored-uses-real-binary",
-            "1",
-            None,
-            Some(&spaced_holder.display().to_string()),
-        );
+        let spaced_str = spaced_holder.display().to_string();
+        let out_g = run_case(&[("HOLDER_BIN", &spaced_str)]);
         assert!(
-            out_f.contains("RC=0") && killed_f,
-            "old-version PPID==1 orphan at a space-containing install path must be \
-             KILLED — holder_exe must recover the full path, not truncate at the \
-             first space (NIT 2), got: {out_f}"
+            out_g.contains("RC=0") && killed_marker.exists(),
+            "PPID==1 orphan at a space-containing path must be REAPED, got: {out_g}"
+        );
+
+        // (h) Non-freenet comm (`/bin/sh`) -> SPARED (RC=1).
+        let out_h = run_case(&[("HOLDER_COMM", "/bin/sh")]);
+        assert!(
+            out_h.contains("RC=1") && !killed_marker.exists(),
+            "non-freenet comm must be SPARED (#6097), got: {out_h}"
+        );
+
+        // (i) PID reused (`lstart` changes after SIGTERM) -> TERM only, no SIGKILL.
+        let out_i = run_case(&[
+            ("IGNORE_TERM", "1"),
+            ("LSTART_AFTER_TERM", "Mon Dec 21 12:05:00 2026"),
+        ]);
+        assert!(
+            out_i.contains("RC=0") && term_marker.exists() && !sigkill_marker.exists(),
+            "reused PID (different lstart after SIGTERM) must NOT receive SIGKILL (#6097), got: {out_i}"
+        );
+
+        // (j) Custom instance flag (`--ws-api-port 7510`) -> SPARED (RC=1).
+        let out_j = run_case(&[("HOLDER_EXTRA_ARGS", "--ws-api-port 7510")]);
+        assert!(
+            out_j.contains("RC=1") && !term_marker.exists() && !sigkill_marker.exists(),
+            "custom --ws-api-port holder must be SPARED without signaling (#6097), got: {out_j}"
+        );
+
+        // (k) Victim ignoring SIGTERM waits 45s (45 `sleep 1` ticks) before SIGKILL (#5577).
+        let out_k = run_case(&[("IGNORE_TERM", "1")]);
+        let sleep_ticks = std::fs::read_to_string(&sleeps_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.trim() == "1")
+            .count();
+        assert!(
+            out_k.contains("RC=0") && term_marker.exists() && sigkill_marker.exists(),
+            "stubborn orphan ignoring SIGTERM must escalate to SIGKILL: {out_k}"
+        );
+        assert_eq!(
+            sleep_ticks, 45,
+            "SIGTERM drain grace before SIGKILL must be 45s (#5577), got {sleep_ticks}s"
+        );
+
+        // (l) Pre-SIGKILL launchd re-check: PID appears in `launchctl list` after
+        // SIGTERM -> TERM sent, SIGKILL NOT sent (regression for M3).
+        let out_l = run_case(&[("IGNORE_TERM", "1"), ("LAUNCHD_PID_AFTER_TERM", "4242")]);
+        assert!(
+            out_l.contains("RC=0") && term_marker.exists() && !sigkill_marker.exists(),
+            "PID listed in launchctl list before SIGKILL must NOT receive SIGKILL, got: {out_l}"
+        );
+
+        // (m) Pre-SIGKILL launchd re-check: `launchctl list` fails after SIGTERM
+        // -> fail-safe skips SIGKILL.
+        let out_m = run_case(&[("IGNORE_TERM", "1"), ("LAUNCHCTL_FAIL_AFTER_TERM", "1")]);
+        assert!(
+            out_m.contains("RC=0") && term_marker.exists() && !sigkill_marker.exists(),
+            "failed launchctl list before SIGKILL must fail safe and skip SIGKILL, got: {out_m}"
+        );
+
+        // (n) STOP_REQUESTED=1 aborts cleanly with RC=3 and zero signals.
+        let out_n = run_case(&[("STOP_REQUESTED", "1")]);
+        assert!(
+            out_n.contains("RC=3") && !term_marker.exists() && !sigkill_marker.exists(),
+            "STOP_REQUESTED=1 must abort reap cleanly with RC=3, got: {out_n}"
         );
     }
 
@@ -3987,6 +4228,134 @@ echo "RC=$?"
         }
     }
 
+    /// Pins which home a Linux purge targets once the uninstall target is
+    /// resolved. The resolve-before-remove wiring that feeds it is covered by
+    /// `resolve_and_remove_service_decides_before_removing_unit` in
+    /// `service/linux.rs`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_purge_home_prefers_service_user_home_in_system_mode() {
+        let alice = PathBuf::from("/home/alice");
+        let bob = PathBuf::from("/home/bob");
+
+        // System mode with the unit's service user: that user's home wins,
+        // even over SUDO_USER (the unit's `User=` is what the node ran as).
+        assert_eq!(
+            linux_purge_home(true, Some(&alice), || Some(bob.clone())),
+            Some(alice.clone()),
+        );
+        // System mode, unit gave no user: fall back to SUDO_USER's home.
+        assert_eq!(
+            linux_purge_home(true, None, || Some(bob.clone())),
+            Some(bob.clone()),
+        );
+        // System mode with nothing resolvable: invoking user's ProjectDirs.
+        assert_eq!(linux_purge_home(true, None, || None), None);
+        // User mode never redirects, and never consults SUDO_USER.
+        assert_eq!(
+            linux_purge_home(false, Some(&alice), || panic!(
+                "user-mode purge must not resolve SUDO_USER"
+            )),
+            None,
+        );
+    }
+
+    /// Regression: the CLI's default config dir (`ConfigPathsArgs::build`
+    /// with no `--config-dir`, as `service status/disable/enable/report` and
+    /// `set-telemetry-preference` use it) must be the dir the node reads
+    /// `config.toml`, the daemon-disabled marker and the telemetry preference
+    /// from: `config_local_dir`. On Windows it was the Roaming `config_dir`,
+    /// so `service disable` and the installer's telemetry choice never reached
+    /// the node. Runs on the Windows Service Unit CI job, where the two differ.
+    #[test]
+    fn cli_default_config_dir_is_the_node_config_dir() {
+        let proj = directories::ProjectDirs::from("", "The Freenet Project Inc", "Freenet")
+            .expect("home dir resolvable on CI");
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = freenet::config::ConfigPathsArgs {
+            // Set so `build` creates nothing under the real profile and skips
+            // the Roaming->Local data migration.
+            data_dir: Some(tmp.path().join("data")),
+            log_dir: Some(tmp.path().join("logs")),
+            ..Default::default()
+        }
+        .build_with_default_dirs(None, || Ok(either::Either::Left(proj.clone())))
+        .unwrap();
+
+        assert_eq!(paths.config_dir(), proj.config_local_dir());
+        assert_eq!(
+            paths.config_dir(),
+            freenet::config::default_config_dir_for(&proj),
+            "CLI and node (ConfigArgs::build) must share one default"
+        );
+        #[cfg(target_os = "windows")]
+        {
+            assert_ne!(
+                paths.config_dir(),
+                proj.config_dir(),
+                "Windows CLI default must be Local AppData, not Roaming"
+            );
+            // The legacy (Roaming) dir is offered for the default dir only.
+            assert_eq!(
+                freenet::config::legacy_cli_config_dir(&paths.config_dir()),
+                Some(proj.config_dir().to_path_buf())
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            freenet::config::legacy_cli_config_dir(&paths.config_dir()),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_cli_config_dir_only_for_default_dir_when_roaming_differs() {
+        let local = Path::new("/l/config");
+        let roaming = Path::new("/r/config");
+        assert_eq!(
+            freenet::config::legacy_cli_config_dir_from(local, local, roaming),
+            Some(roaming.to_path_buf())
+        );
+        // A custom --config-dir never falls back to the Roaming dir.
+        assert_eq!(
+            freenet::config::legacy_cli_config_dir_from(Path::new("/custom"), local, roaming),
+            None
+        );
+        // Linux/macOS: the two defaults coincide, so there is no legacy dir.
+        assert_eq!(
+            freenet::config::legacy_cli_config_dir_from(local, local, local),
+            None
+        );
+    }
+
+    /// A disable marker an older CLI wrote to the legacy dir never disabled
+    /// the node. `status` reports it as stale and `enable` clears it, without
+    /// touching the node's own marker semantics.
+    #[test]
+    fn legacy_disabled_marker_is_reported_stale_and_cleared() {
+        use super::super::daemon_control::{is_daemon_disabled, write_disabled_marker};
+        let tmp = tempfile::tempdir().unwrap();
+        let node_dir = tmp.path().join("local");
+        let legacy_dir = tmp.path().join("roaming");
+        write_disabled_marker(&legacy_dir).unwrap();
+
+        assert!(!is_daemon_disabled(&node_dir), "node must not honor it");
+        assert!(stale_legacy_disabled_marker(&node_dir, Some(&legacy_dir)).is_some());
+        assert!(stale_legacy_disabled_marker(&node_dir, None).is_none());
+
+        // When the node's own marker exists, that is what status reports.
+        write_disabled_marker(&node_dir).unwrap();
+        assert!(stale_legacy_disabled_marker(&node_dir, Some(&legacy_dir)).is_none());
+
+        assert!(clear_legacy_disabled_marker(Some(&legacy_dir)).is_some());
+        assert!(!is_daemon_disabled(&legacy_dir));
+        assert!(
+            is_daemon_disabled(&node_dir),
+            "enable's legacy cleanup is separate"
+        );
+        assert!(clear_legacy_disabled_marker(Some(&legacy_dir)).is_none());
+    }
+
     // ── Wrapper backoff state machine tests ──
 
     #[test]
@@ -3995,7 +4364,7 @@ echo "RC=$?"
         state.consecutive_failures = 3;
         state.backoff_secs = 80;
 
-        let action = next_wrapper_action(&mut state, 42, false, Some(true));
+        let action = next_wrapper_action(&mut state, 42, false, Some(true), false);
         assert_eq!(action, WrapperAction::Update);
         assert_eq!(state.consecutive_failures, 0);
         assert_eq!(state.backoff_secs, WRAPPER_INITIAL_BACKOFF_SECS);
@@ -4007,12 +4376,12 @@ echo "RC=$?"
         let mut state = WrapperState::new();
         assert_eq!(state.backoff_secs, 10);
 
-        let action = next_wrapper_action(&mut state, 42, false, Some(false));
+        let action = next_wrapper_action(&mut state, 42, false, Some(false), false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 10 });
         assert_eq!(state.consecutive_failures, 1);
         assert_eq!(state.backoff_secs, 20); // doubled
 
-        let action = next_wrapper_action(&mut state, 42, false, Some(false));
+        let action = next_wrapper_action(&mut state, 42, false, Some(false), false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 20 });
         assert_eq!(state.backoff_secs, 40);
     }
@@ -4026,7 +4395,7 @@ echo "RC=$?"
         state.consecutive_failures = WRAPPER_MAX_CONSECUTIVE_FAILURES - 1;
         note_child_runtime(&mut state, WRAPPER_MIN_HEALTHY_RUNTIME_SECS);
         assert_eq!(state.consecutive_failures, 0);
-        next_wrapper_action(&mut state, 42, false, Some(false));
+        next_wrapper_action(&mut state, 42, false, Some(false), false);
         assert_eq!(state.consecutive_failures, 1);
     }
 
@@ -4036,7 +4405,7 @@ echo "RC=$?"
         // that cannot leave an old version), so the streak must survive.
         let mut state = WrapperState::new();
         for _ in 0..4 {
-            next_wrapper_action(&mut state, 42, false, Some(false));
+            next_wrapper_action(&mut state, 42, false, Some(false), false);
         }
         let streak = state.identical_failure_streak;
         assert!(state.backoff_secs > WRAPPER_INITIAL_BACKOFF_SECS);
@@ -4081,15 +4450,18 @@ echo "RC=$?"
             }
         }
         let wrapper = &src[open..close.expect("run_wrapper_loop braces never balance")];
+        let wrapper_flat: String = wrapper.split_whitespace().collect();
         let pos = |needle: &str| {
-            wrapper
-                .find(needle)
+            let flat_needle: String = needle.split_whitespace().collect();
+            wrapper_flat
+                .find(&flat_needle)
                 .unwrap_or_else(|| panic!("run_wrapper_loop must contain `{needle}`"))
         };
         let measured = pos("let child_runtime_secs = child_started.elapsed().as_secs();");
         let noted = pos("note_child_runtime(&mut state, child_runtime_secs);");
         let sentinel = pos("if exit_code == SENTINEL_RESTART {");
-        let update = pos("spawn_update_command(&exe_path, log_dir, Some(exit_code))");
+        let update =
+            pos("spawn_update_command(&exe_path, log_dir, PostStopEnv::ExitCode(exit_code))");
         let decided = pos("next_wrapper_action(&mut state, exit_code, is_port_conflict");
         assert!(
             measured < update,
@@ -4198,11 +4570,12 @@ echo "RC=$?"
         let mut attempts_at = Vec::new();
         let mut gave_up_at = None;
         for crash in 1..=200u32 {
-            match next_wrapper_action(&mut state, 1, false, None) {
+            match next_wrapper_action(&mut state, 1, false, None, false) {
                 WrapperAction::BackoffAndRelaunch { .. } => {}
                 other @ (WrapperAction::Update
                 | WrapperAction::Exit
-                | WrapperAction::KillAndRetry) => {
+                | WrapperAction::KillAndRetry
+                | WrapperAction::RetryAfterOrphanReap) => {
                     panic!("crash {crash}: {other:?}")
                 }
             }
@@ -4219,28 +4592,170 @@ echo "RC=$?"
         assert!(!(0..3).any(crash_update_due), "not before the third crash");
     }
 
-    /// #6157 review: the crash-loop update runs only after an ordinary crash.
-    /// Not after an exit 42 or a probation crash (each already ran an update
-    /// for this exit), and not after a port conflict: the attempt forwards the
-    /// exit code, which during probation `freenet update` would count as a
-    /// crash, so a stale process holding the port after an update could roll
-    /// back and pin a good release.
+    /// #6157 / #6877: `crash_update_wanted` forwards `PostStopEnv::ExitCode`
+    /// on ordinary crashes, uses `PostStopEnv::SupervisedNoCrash` (`""`) on
+    /// `is_port_conflict` loops so probation never counts a crash while keeping
+    /// the supervised opt-out and download budget, and skips exit 0, exit 43,
+    /// exit 42, exit 47, and probation crashes.
     #[test]
-    fn the_crash_loop_update_skips_port_conflicts_and_exits_already_updated() {
-        assert!(
+    fn the_crash_loop_update_distinguishes_port_conflicts_crashes_and_skipped_exits() {
+        assert_eq!(
             crash_update_wanted(1, false, false, 3),
-            "an ordinary crash at 3"
+            Some(wrapper::PostStopEnv::ExitCode(1)),
+            "an ordinary crash at 3 forwards its exit code"
         );
-        assert!(
-            !crash_update_wanted(1, true, false, 3),
-            "a port conflict must not reach `freenet update` as a crash"
+        assert_eq!(
+            crash_update_wanted(1, true, false, 3),
+            Some(wrapper::PostStopEnv::SupervisedNoCrash),
+            "a port conflict must check for updates with SupervisedNoCrash, never ExitCode"
         );
-        assert!(!crash_update_wanted(1, false, true, 3), "a probation crash");
-        assert!(
-            !crash_update_wanted(WRAPPER_EXIT_UPDATE_NEEDED, false, false, 3),
+        assert_eq!(
+            crash_update_wanted(0, false, false, 3),
+            None,
+            "clean exit 0 never runs a crash-loop update"
+        );
+        assert_eq!(
+            crash_update_wanted(WRAPPER_EXIT_ALREADY_RUNNING, false, false, 3),
+            None,
+            "exit 43 already running never runs a crash-loop update"
+        );
+        assert_eq!(
+            crash_update_wanted(1, false, true, 3),
+            None,
+            "a probation crash already ran its rollback check"
+        );
+        assert_eq!(
+            crash_update_wanted(WRAPPER_EXIT_UPDATE_NEEDED, false, false, 3),
+            None,
             "an exit 42 already ran an update"
         );
-        assert!(!crash_update_wanted(1, false, false, 4), "not a due count");
+        assert_eq!(
+            crash_update_wanted(1, false, false, 4),
+            None,
+            "not a due count"
+        );
+    }
+
+    /// #6877: in a persistent port-conflict loop (`is_port_conflict == true`),
+    /// every 4th exit falls through `KillAndRetry` to `BackoffAndRelaunch` and
+    /// increments `consecutive_failures`, scheduling bounded update checks at
+    /// consecutive failures 3, 6, 12, 24, and 48 (exits 12, 24, 48, 96, 192)
+    /// before giving up at 50 consecutive failures (exit 200), even while an
+    /// unexpired probation marker exists (`is_probation_crash` is false for
+    /// port conflicts).
+    #[test]
+    fn port_conflict_loop_schedules_five_bounded_update_checks_before_give_up() {
+        let mut state = WrapperState::new();
+        let mut checks_at_failures = Vec::new();
+        let mut checks_at_exits = Vec::new();
+        let mut backoff_waits = Vec::new();
+        let mut gave_up_at_exit = None;
+        for exit_num in 1..=250u32 {
+            let probation_crash = is_probation_crash(1, true, /* probation_live */ true);
+            assert!(!probation_crash);
+            match next_wrapper_action(&mut state, 1, true, None, false) {
+                WrapperAction::KillAndRetry => {}
+                WrapperAction::BackoffAndRelaunch { secs } => {
+                    if state.consecutive_failures >= WRAPPER_MAX_CONSECUTIVE_FAILURES {
+                        gave_up_at_exit = Some(exit_num);
+                        break;
+                    }
+                    backoff_waits.push(secs);
+                    if let Some(env_mode) =
+                        crash_update_wanted(1, true, probation_crash, state.consecutive_failures)
+                    {
+                        assert_eq!(env_mode, wrapper::PostStopEnv::SupervisedNoCrash);
+                        checks_at_failures.push(state.consecutive_failures);
+                        checks_at_exits.push(exit_num);
+                    }
+                }
+                other @ (WrapperAction::Update
+                | WrapperAction::Exit
+                | WrapperAction::RetryAfterOrphanReap) => {
+                    panic!("exit {exit_num}: unexpected {other:?}")
+                }
+            }
+        }
+        assert_eq!(gave_up_at_exit, Some(200));
+        assert_eq!(checks_at_failures, vec![3, 6, 12, 24, 48]);
+        assert_eq!(checks_at_exits, vec![12, 24, 48, 96, 192]);
+        assert_eq!(
+            backoff_waits.len(),
+            (WRAPPER_MAX_CONSECUTIVE_FAILURES - 1) as usize
+        );
+        assert_eq!(
+            &backoff_waits[..6],
+            &[10, 20, 40, 80, 160, 300],
+            "persistent port-conflict cycles must double backoff rather than resetting to 10s on KillAndRetry"
+        );
+        assert!(
+            backoff_waits[6..]
+                .iter()
+                .all(|&s| s == WRAPPER_MAX_BACKOFF_SECS),
+            "later port-conflict cycles must stay capped at WRAPPER_MAX_BACKOFF_SECS"
+        );
+    }
+
+    #[test]
+    fn healthy_runtime_resets_partial_port_conflict_kills_and_restores_fresh_retry_budget() {
+        let mut state = WrapperState::new();
+        assert_eq!(
+            next_wrapper_action(&mut state, 1, true, None, false),
+            WrapperAction::KillAndRetry
+        );
+        assert_eq!(
+            next_wrapper_action(&mut state, 1, true, None, false),
+            WrapperAction::KillAndRetry
+        );
+        assert_eq!(state.port_conflict_kills, 2);
+
+        // Third launch succeeds and runs healthily (>= 300s) before later exiting.
+        note_child_runtime(&mut state, WRAPPER_MIN_HEALTHY_RUNTIME_SECS);
+        assert_eq!(
+            state.port_conflict_kills, 0,
+            "healthy runtime must clear partial port_conflict_kills so a later episode gets all 3 retries"
+        );
+        for expected_kills in 1..=WRAPPER_MAX_PORT_CONFLICT_KILLS {
+            assert_eq!(
+                next_wrapper_action(&mut state, 1, true, None, false),
+                WrapperAction::KillAndRetry
+            );
+            assert_eq!(state.port_conflict_kills, expected_kills);
+        }
+    }
+
+    /// #6877: `update_command` sets `FREENET_POST_STOP_EXIT_CODE` according to
+    /// `PostStopEnv`: removed on `Unset`, empty string on `SupervisedNoCrash`,
+    /// and the decimal exit code on `ExitCode`.
+    #[test]
+    fn update_command_sets_post_stop_env_for_each_mode() {
+        use std::ffi::OsStr;
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("freenet");
+        let var = OsStr::new(super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR);
+
+        let unset_cmd = wrapper::update_command(&exe, tmp.path(), wrapper::PostStopEnv::Unset);
+        let unset_entry = unset_cmd
+            .get_envs()
+            .find(|(k, _)| *k == var)
+            .expect("Unset must explicitly env_remove POST_STOP_EXIT_CODE_ENV_VAR");
+        assert_eq!(unset_entry.1, None);
+
+        let no_crash_cmd =
+            wrapper::update_command(&exe, tmp.path(), wrapper::PostStopEnv::SupervisedNoCrash);
+        let no_crash_entry = no_crash_cmd
+            .get_envs()
+            .find(|(k, _)| *k == var)
+            .expect("SupervisedNoCrash must set POST_STOP_EXIT_CODE_ENV_VAR");
+        assert_eq!(no_crash_entry.1, Some(OsStr::new("")));
+
+        let code_cmd =
+            wrapper::update_command(&exe, tmp.path(), wrapper::PostStopEnv::ExitCode(101));
+        let code_entry = code_cmd
+            .get_envs()
+            .find(|(k, _)| *k == var)
+            .expect("ExitCode must set POST_STOP_EXIT_CODE_ENV_VAR");
+        assert_eq!(code_entry.1, Some(OsStr::new("101")));
     }
 
     /// #6157 review: on the macOS app, `freenet update` exits 44 after staging
@@ -4389,7 +4904,7 @@ echo "RC=$?"
         let f = &f[..end];
         assert!(
             f.contains(
-                "run_bounded_update(exe_path,log_dir,exit_code,\"theupdatetaskended\",updating,)"
+                "run_bounded_update(exe_path,log_dir,PostStopEnv::ExitCode(exit_code),\"theupdatetaskended\",updating,)"
             ),
             "probation_update_after_task_end must use the shared bounded update: {f}"
         );
@@ -4421,10 +4936,10 @@ echo "RC=$?"
         };
         let give_up = at("Givingupafter");
         let gate = at(
-            "ifcrash_update_wanted(exit_code,is_port_conflict,probation_crash,state.consecutive_failures,){",
+            "ifletSome(post_stop_env)=crash_update_wanted(exit_code,is_port_conflict,probation_crash,state.consecutive_failures,){",
         );
         let call = at(
-            "letrun=crash_loop_update(&exe_path,log_dir,exit_code,state.consecutive_failures,||{",
+            "letrun=crash_loop_update(&exe_path,log_dir,post_stop_env,state.consecutive_failures,||{",
         );
         let updating = at("status_tx.send(WrapperStatus::Updating).ok();");
         let decide = at("matchrun.next{");
@@ -4465,12 +4980,29 @@ echo "RC=$?"
                 .unwrap_or(rest.len());
             &rest[..=end.min(rest.len() - 1)]
         };
+        let restart_arm = &body[restart..bundle];
+        assert!(
+            restart_arm.contains("clear_stuck_status_file(log_dir);")
+                && restart_arm.contains("clear_stuck_streak_file(log_dir);")
+                && restart_arm.ends_with("state=WrapperState::new();continue;}"),
+            "RestartWrapper clears stuck files and relaunches cleanly on failed re-exec: {restart_arm}"
+        );
+        assert!(
+            bundle_arm.contains("clear_stuck_status_file(log_dir);")
+                && bundle_arm.contains("clear_stuck_streak_file(log_dir);"),
+            "ExitForBundleUpdater clears stuck files before exiting: {bundle_arm}"
+        );
+
         let f = body_of("crash_loop_update");
         let claim = f
             .find("auto_update::claim_update_attempt()")
             .expect("crash_loop_update claims the attempt");
+        assert!(
+            f.contains("PostStopEnv::SupervisedNoCrash=>\"aport-conflictloop\""),
+            "crash_loop_update distinguishes port-conflict loop label: {f}"
+        );
         let run = f
-            .find("run_bounded_update(exe_path,log_dir,exit_code,\"acrashloop\",updating)")
+            .find("run_bounded_update(exe_path,log_dir,post_stop_env,after,updating)")
             .expect("crash_loop_update uses the shared bounded update");
         assert!(claim < run, "the claim comes before the update");
 
@@ -4478,7 +5010,7 @@ echo "RC=$?"
         let updating = f.find("updating();").expect("tells the tray first");
         let clock = f.find("letclock=RealTime::new();").expect("times the run");
         let next = f
-            .find("bounded_update_next(exe_path,log_dir,exit_code,after)")
+            .find("bounded_update_next(exe_path,log_dir,post_stop_env,after)")
             .expect("runs the update");
         let took = f.find("took:clock.now(),").expect("returns the time taken");
         assert!(updating < clock && clock < next && next < took);
@@ -4489,7 +5021,7 @@ echo "RC=$?"
                 .unwrap_or_else(|| panic!("bounded_update_next is missing `{needle}`"))
         };
         let spawn = at(
-            "spawn_update_command_bounded(exe_path,log_dir,Some(exit_code),CRASH_UPDATE_TIMEOUT,)",
+            "spawn_update_command_bounded(exe_path,log_dir,post_stop_env,CRASH_UPDATE_TIMEOUT,)",
         );
         let stopped = at("BoundedUpdate::Stopped{replaced}=>{");
         let after_stop = at("returncrash_loop_update_after_stop(replaced);");
@@ -4605,9 +5137,12 @@ echo "RC=$?"
             let mut tries = 0;
             let outcome = loop {
                 let started = std::time::Instant::now();
-                let outcome = spawn_update_command_until(&exe, tmp.path(), Some(1), || {
-                    marker.exists() || started.elapsed() > std::time::Duration::from_secs(60)
-                });
+                let outcome = spawn_update_command_until(
+                    &exe,
+                    tmp.path(),
+                    wrapper::PostStopEnv::ExitCode(1),
+                    || marker.exists() || started.elapsed() > std::time::Duration::from_secs(60),
+                );
                 match &outcome {
                     BoundedUpdate::Finished(Err(e))
                         if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 =>
@@ -4653,6 +5188,10 @@ echo "RC=$?"
     /// no binary in place. The wrapper puts the moved-aside one back, and
     /// touches nothing when the binary is in place.
     #[test]
+    #[allow(
+        deprecated,
+        reason = "filetime deprecates set_file_mtime on rustc >= 1.99 in favour of std::fs::set_times, which needs rustc 1.99; our rust-version is 1.95"
+    )]
     fn a_stopped_update_never_leaves_the_install_without_a_binary() {
         let tmp = tempfile::tempdir().unwrap();
         let exe = tmp.path().join(if cfg!(windows) {
@@ -4699,14 +5238,14 @@ echo "RC=$?"
     #[test]
     fn test_wrapper_exit_43_exits_immediately() {
         let mut state = WrapperState::new();
-        let action = next_wrapper_action(&mut state, 43, false, None);
+        let action = next_wrapper_action(&mut state, 43, false, None, false);
         assert_eq!(action, WrapperAction::Exit);
     }
 
     #[test]
-    fn test_wrapper_exit_0_exits_cleanly() {
+    fn test_wrapper_exit_0_while_terminating_exits_cleanly() {
         let mut state = WrapperState::new();
-        let action = next_wrapper_action(&mut state, 0, false, None);
+        let action = next_wrapper_action(&mut state, 0, false, None, true);
         assert_eq!(action, WrapperAction::Exit);
     }
 
@@ -4715,30 +5254,30 @@ echo "RC=$?"
         let mut state = WrapperState::new();
 
         // First crash: 10s
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 10 });
         assert_eq!(state.backoff_secs, 20);
 
         // Second: 20s
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 20 });
         assert_eq!(state.backoff_secs, 40);
 
         // Keep doubling...
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 40 });
         assert_eq!(state.backoff_secs, 80);
 
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 80 });
         assert_eq!(state.backoff_secs, 160);
 
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 160 });
         assert_eq!(state.backoff_secs, 300); // capped at MAX
 
         // Should stay capped
-        let action = next_wrapper_action(&mut state, 1, false, None);
+        let action = next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 300 });
         assert_eq!(state.backoff_secs, 300);
 
@@ -4750,23 +5289,23 @@ echo "RC=$?"
         let mut state = WrapperState::new();
 
         // First port conflict: kill and retry
-        let action = next_wrapper_action(&mut state, 1, true, None);
+        let action = next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(action, WrapperAction::KillAndRetry);
         assert_eq!(state.port_conflict_kills, 1);
         assert_eq!(state.backoff_secs, WRAPPER_INITIAL_BACKOFF_SECS);
 
         // Second: still kill and retry
-        let action = next_wrapper_action(&mut state, 1, true, None);
+        let action = next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(action, WrapperAction::KillAndRetry);
         assert_eq!(state.port_conflict_kills, 2);
 
         // Third: still kill and retry (at the limit)
-        let action = next_wrapper_action(&mut state, 1, true, None);
+        let action = next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(action, WrapperAction::KillAndRetry);
         assert_eq!(state.port_conflict_kills, 3);
 
         // Fourth: exceeds limit, falls through to backoff
-        let action = next_wrapper_action(&mut state, 1, true, None);
+        let action = next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(action, WrapperAction::BackoffAndRelaunch { secs: 10 });
         assert_eq!(state.port_conflict_kills, 0); // reset on fallthrough
         assert_eq!(state.consecutive_failures, 1);
@@ -4777,7 +5316,7 @@ echo "RC=$?"
         let mut state = WrapperState::new();
         state.backoff_secs = 160; // simulate previous crashes
 
-        let action = next_wrapper_action(&mut state, 1, true, None);
+        let action = next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(action, WrapperAction::KillAndRetry);
         assert_eq!(state.backoff_secs, WRAPPER_INITIAL_BACKOFF_SECS);
     }
@@ -4789,7 +5328,7 @@ echo "RC=$?"
         let mut state = WrapperState::new();
         // First two identical crashes: below threshold, no stuck signal.
         for expected_streak in 1..WRAPPER_STUCK_NOTIFY_THRESHOLD {
-            next_wrapper_action(&mut state, 1, false, None);
+            next_wrapper_action(&mut state, 1, false, None, false);
             assert!(
                 !state.stuck_just_crossed,
                 "should not fire at streak {expected_streak}"
@@ -4797,14 +5336,14 @@ echo "RC=$?"
             assert_eq!(state.identical_failure_streak, expected_streak);
         }
         // The Nth identical crash crosses the threshold exactly once.
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert!(state.stuck_just_crossed, "must fire at threshold");
         assert_eq!(
             state.identical_failure_streak,
             WRAPPER_STUCK_NOTIFY_THRESHOLD
         );
         // Subsequent identical crashes must NOT re-fire (once per episode).
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert!(!state.stuck_just_crossed, "must not re-fire after crossing");
         assert_eq!(
             state.identical_failure_streak,
@@ -4816,10 +5355,10 @@ echo "RC=$?"
     fn test_stuck_streak_resets_when_failure_cause_changes() {
         let mut state = WrapperState::new();
         // Two crashes with code 1, then a different code resets the streak.
-        next_wrapper_action(&mut state, 1, false, None);
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(state.identical_failure_streak, 2);
-        next_wrapper_action(&mut state, 7, false, None);
+        next_wrapper_action(&mut state, 7, false, None, false);
         assert_eq!(state.identical_failure_streak, 1, "new cause resets streak");
         assert!(!state.stuck_just_crossed);
     }
@@ -4828,10 +5367,10 @@ echo "RC=$?"
     fn test_stuck_signature_distinguishes_port_conflict() {
         let mut state = WrapperState::new();
         // Same exit code but different port-conflict flag = different signature.
-        next_wrapper_action(&mut state, 1, true, None);
-        next_wrapper_action(&mut state, 1, true, None);
+        next_wrapper_action(&mut state, 1, true, None, false);
+        next_wrapper_action(&mut state, 1, true, None, false);
         assert_eq!(state.identical_failure_streak, 2);
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert_eq!(
             state.identical_failure_streak, 1,
             "port-conflict flag is part of the signature"
@@ -4846,7 +5385,7 @@ echo "RC=$?"
         let mut state = WrapperState::new();
         let mut fired = 0;
         for _ in 0..WRAPPER_STUCK_NOTIFY_THRESHOLD {
-            next_wrapper_action(&mut state, 1, true, None);
+            next_wrapper_action(&mut state, 1, true, None, false);
             if state.stuck_just_crossed {
                 fired += 1;
             }
@@ -4856,22 +5395,24 @@ echo "RC=$?"
 
     #[test]
     fn test_stuck_streak_cleared_by_clean_exit() {
-        let mut state = WrapperState::new();
-        next_wrapper_action(&mut state, 1, false, None);
-        next_wrapper_action(&mut state, 1, false, None);
-        assert_eq!(state.identical_failure_streak, 2);
-        // Clean exit (code 0) resets the streak so a later failure starts fresh.
-        next_wrapper_action(&mut state, 0, false, None);
-        assert_eq!(state.identical_failure_streak, 0);
-        assert!(state.last_failure_signature.is_none());
+        // Whether or not the wrapper was asked to stop (#5228).
+        for terminating in [true, false] {
+            let mut state = WrapperState::new();
+            next_wrapper_action(&mut state, 1, false, None, false);
+            next_wrapper_action(&mut state, 1, false, None, false);
+            assert_eq!(state.identical_failure_streak, 2);
+            next_wrapper_action(&mut state, 0, false, None, terminating);
+            assert_eq!(state.identical_failure_streak, 0);
+            assert!(state.last_failure_signature.is_none());
+        }
     }
 
     #[test]
     fn test_stuck_streak_cleared_by_successful_update() {
         let mut state = WrapperState::new();
-        next_wrapper_action(&mut state, 1, false, None);
-        next_wrapper_action(&mut state, 1, false, None);
-        next_wrapper_action(&mut state, 42, false, Some(true));
+        next_wrapper_action(&mut state, 1, false, None, false);
+        next_wrapper_action(&mut state, 1, false, None, false);
+        next_wrapper_action(&mut state, 42, false, Some(true), false);
         assert_eq!(state.identical_failure_streak, 0);
         assert!(state.last_failure_signature.is_none());
     }
@@ -4922,28 +5463,24 @@ echo "RC=$?"
     fn test_wrapper_exit_port_in_use_backs_off_without_kill_update_or_probation() {
         assert!(!is_probation_crash(WRAPPER_EXIT_PORT_IN_USE, false, true));
         assert!(!is_probation_crash(WRAPPER_EXIT_PORT_IN_USE, true, true));
-        assert!(!crash_update_wanted(
-            WRAPPER_EXIT_PORT_IN_USE,
-            false,
-            false,
-            3
-        ));
-        assert!(!crash_update_wanted(
-            WRAPPER_EXIT_PORT_IN_USE,
-            true,
-            false,
-            3
-        ));
+        assert_eq!(
+            crash_update_wanted(WRAPPER_EXIT_PORT_IN_USE, false, false, 3),
+            None
+        );
+        assert_eq!(
+            crash_update_wanted(WRAPPER_EXIT_PORT_IN_USE, true, false, 3),
+            None
+        );
 
         let mut state = WrapperState::new();
         // Even if stderr also contained "already in use", exit 47 must NOT
         // return KillAndRetry (the holder is not Freenet).
-        let a1 = next_wrapper_action(&mut state, WRAPPER_EXIT_PORT_IN_USE, true, None);
+        let a1 = next_wrapper_action(&mut state, WRAPPER_EXIT_PORT_IN_USE, true, None, false);
         assert!(matches!(a1, WrapperAction::BackoffAndRelaunch { secs } if secs > 0));
         assert_eq!(state.port_conflict_kills, 0);
         assert_eq!(state.consecutive_failures, 1);
 
-        let a2 = next_wrapper_action(&mut state, WRAPPER_EXIT_PORT_IN_USE, true, None);
+        let a2 = next_wrapper_action(&mut state, WRAPPER_EXIT_PORT_IN_USE, true, None, false);
         assert!(matches!(a2, WrapperAction::BackoffAndRelaunch { .. }));
         assert_eq!(state.port_conflict_kills, 0);
         assert_eq!(state.consecutive_failures, 2);
@@ -4969,7 +5506,7 @@ echo "RC=$?"
         // from the caller), the recorded signature must force the port-conflict
         // flag for honest messaging.
         let mut state = WrapperState::new();
-        let action = next_wrapper_action(&mut state, 43, false, None);
+        let action = next_wrapper_action(&mut state, 43, false, None, false);
         assert_eq!(action, WrapperAction::Exit);
         assert_eq!(
             state.last_failure_signature,
@@ -5133,13 +5670,13 @@ echo "RC=$?"
     fn test_signature_change_flag_set_only_on_change_not_first_failure() {
         let mut state = WrapperState::new();
         // First failure: None -> Some, no stale file to clear.
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert!(!state.signature_changed, "first failure is not a change");
         // Same cause again: still no change.
-        next_wrapper_action(&mut state, 1, false, None);
+        next_wrapper_action(&mut state, 1, false, None, false);
         assert!(!state.signature_changed);
         // Different cause: change flagged.
-        next_wrapper_action(&mut state, 7, false, None);
+        next_wrapper_action(&mut state, 7, false, None, false);
         assert!(state.signature_changed, "cause change must flag");
         assert_eq!(state.identical_failure_streak, 1);
     }
@@ -5217,15 +5754,28 @@ echo "RC=$?"
         let tmp = tempfile::tempdir().unwrap();
         let (tx, rx) = mpsc::channel::<super::super::tray::TrayAction>();
         // Pre-load Quit so it's found on the first channel check
+        let pending = std::cell::RefCell::new(std::collections::VecDeque::new());
+        tx.send(super::super::tray::TrayAction::Stop).unwrap();
         tx.send(super::super::tray::TrayAction::Quit).unwrap();
 
         // Use a non-resolvable address to force the retry loop.
-        // The function should find the Quit action after the first sleep
-        // and return false without waiting for the full timeout.
-        let result = wait_for_network_ready_inner(tmp.path(), "nonexistent.invalid:1", Some(&rx));
+        // The function should find the Quit action after the first sleep,
+        // buffer the earlier Stop action, and return false promptly.
+        let result = wait_for_network_ready_inner(
+            tmp.path(),
+            "nonexistent.invalid:1",
+            Some((&rx, &pending)),
+        );
         assert!(
             !result,
             "Should return false when Quit is received during wait"
+        );
+        assert!(
+            matches!(
+                pending.borrow().front(),
+                Some(super::super::tray::TrayAction::Stop)
+            ),
+            "Non-Quit actions before Quit must be preserved in pending buffer"
         );
     }
 
@@ -5356,18 +5906,27 @@ echo "RC=$?"
                 .join("\n")
         };
         // Every wrapper update path builds its command in `update_command`.
-        for spawner in [
-            "pub(super) fn spawn_update_command(",
-            "fn spawn_update_command_until(",
+        for (spawner, via) in [
+            (
+                "pub(super) fn spawn_update_command(",
+                "spawn_update_command_with_shutdown(",
+            ),
+            (
+                "fn spawn_update_command_with_shutdown(",
+                "spawn_update_command_until(exe_path, log_dir, post_stop_env",
+            ),
+            (
+                "fn spawn_update_command_until(",
+                "update_command(exe_path, log_dir, post_stop_env)",
+            ),
         ] {
             let body = body_of(spawner);
             assert!(
-                body.contains("update_command(exe_path, log_dir, post_stop_exit_code)")
-                    && !body.contains("Command::new"),
-                "`{spawner}` must build its command with `update_command`"
+                body.contains(via) && !body.contains("Command::new"),
+                "`{spawner}` must reach `update_command` through `{via}`"
             );
         }
-        let spawn = body_of("\nfn update_command(");
+        let spawn = body_of("pub(super) fn update_command(");
         for pattern in [
             "let (stdout, stderr) = update_output_stdio(log_dir);",
             ".stdin(std::process::Stdio::null())",
@@ -5484,9 +6043,11 @@ echo "RC=$?"
         // exported (only on the exit-42 update/crash branch), and bind the env
         // name from the rollback module's constant.
         assert!(
-            src.contains("{post_stop_env}=$EXIT_CODE \"{binary}\" update --quiet"),
-            "macOS wrapper must pass the node exit code to its post-stop \
-             `freenet update` for crash-loop auto-rollback (#4073)"
+            src.contains("POST_STOP_STATUS=\"$EXIT_CODE\"")
+                && src
+                    .contains("{post_stop_env}=\"$POST_STOP_STATUS\" \"{binary}\" update --quiet"),
+            "macOS wrapper must default POST_STOP_STATUS to $EXIT_CODE and pass it \
+             to `freenet update` for crash-loop auto-rollback (#4073, #6877)"
         );
         assert!(
             src.contains("post_stop_env = super::super::rollback::POST_STOP_EXIT_CODE_ENV_VAR"),
@@ -5539,7 +6100,7 @@ echo "RC=$?"
         let captured = tmp.path().join("logged");
         let harness = format!(
             "logger() {{ shift 2; [ \"$1\" = -f ] && cat \"$2\" >> '{log}'; }}\n\
-             EXIT_CODE=42\n{function}\nrun_update\necho \"rc=$?\"\n",
+             EXIT_CODE=42\n{function}\nrun_update\necho \"rc1=$?\"\nrun_update \"\"\necho \"rc2=$?\"\n",
             log = captured.display(),
         );
         let out = std::process::Command::new("sh")
@@ -5550,13 +6111,14 @@ echo "RC=$?"
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout.contains("rc=3"),
-            "the updater's status survives: {stdout}"
+            stdout.contains("rc1=3") && stdout.contains("rc2=3"),
+            "the updater's status survives both default and empty post-stop runs: {stdout}"
         );
         let logged = std::fs::read_to_string(&captured).unwrap_or_default();
         assert!(
-            logged.contains("post-stop=42 args=update --quiet"),
-            "the updater's stderr reaches logger: {logged:?}"
+            logged.contains("post-stop=42 args=update --quiet")
+                && logged.contains("post-stop= args=update --quiet"),
+            "run_update forwards EXIT_CODE by default and empty string on `run_update \"\"`: {logged:?}"
         );
         let leftovers = std::fs::read_dir(tmp.path())
             .unwrap()
@@ -5582,20 +6144,23 @@ echo "RC=$?"
         // Counts, not presence: with two sites of each kind, a presence check
         // is satisfied by either one, so one regressing would go unnoticed.
         // The post-stop auto-update paths pass the node's exit code.
+        let flat: String = src.split_whitespace().collect();
         assert_eq!(
-            src.matches("spawn_update_command(&exe_path, log_dir, Some(exit_code))")
-                .count(),
+            flat.matches(
+                "spawn_update_command(&exe_path,log_dir,PostStopEnv::ExitCode(exit_code))"
+            )
+            .count(),
             2,
-            "the wrapper's post-stop auto-updates must pass Some(exit_code) so \
+            "the wrapper's post-stop auto-updates must pass PostStopEnv::ExitCode(exit_code) so \
              `freenet update` can drive crash-loop auto-rollback (#4073)"
         );
         // Manual / tray "Check for Updates" paths must NOT pass an exit code —
         // they are not crashes and must never be counted toward a rollback.
         assert_eq!(
-            src.matches("spawn_update_command(&exe_path, log_dir, None)")
+            flat.matches("spawn_update_command(&exe_path,log_dir,PostStopEnv::Unset)")
                 .count(),
             3,
-            "manual tray update paths must pass None so they are not counted as \
+            "manual tray update paths must pass PostStopEnv::Unset so they are not counted as \
              probation crashes (#4073)"
         );
         assert_eq!(
@@ -5603,20 +6168,16 @@ echo "RC=$?"
             2 + 3 + 1,
             "every call site is one of the forms above (plus the definition)"
         );
-        // The crash-loop update (#6152) is post-stop too: it runs because the
-        // node crashed, so it passes the crash's exit code (which also keeps
-        // `freenet update`'s supervised download budget). It is bounded in
-        // time, so it uses its own spawner, through `run_bounded_update`, which
-        // the probation update after an exit 46 (#5974) shares; that forwards
-        // 46 so `freenet update` reads it as not a crash.
-        let flat: String = src.split_whitespace().collect();
+        // The crash-loop / port-conflict update (#6152, #6877) and exit-46
+        // probation update (#5974) share `run_bounded_update`, which forwards
+        // `post_stop_env` (`PostStopEnv::ExitCode` or `PostStopEnv::SupervisedNoCrash`).
         assert_eq!(
             flat.matches(
-                "spawn_update_command_bounded(exe_path,log_dir,Some(exit_code),CRASH_UPDATE_TIMEOUT,)"
+                "spawn_update_command_bounded(exe_path,log_dir,post_stop_env,CRASH_UPDATE_TIMEOUT,)"
             )
             .count(),
             1,
-            "the shared bounded update must pass Some(exit_code) (#6152, #5974)"
+            "the shared bounded update must pass post_stop_env (#6152, #5974, #6877)"
         );
         assert_eq!(
             src.matches("spawn_update_command_bounded(").count(),
@@ -5816,104 +6377,1133 @@ echo "RC=$?"
         );
     }
 
-    // Behavioral regression for the doctor reap step (#3967): the original
-    // incident's orphan ignored SIGTERM for >11s and needed SIGKILL. This proves
-    // `kill_pattern_escalating` actually escalates: a child that traps and
-    // ignores SIGTERM must still be reaped (via SIGKILL) and counted as a
-    // survivor. Uses a real child whose argv carries a unique marker so the
-    // user-scoped `pgrep -f` matches exactly this process and nothing else.
+    // =========================================================================
+    // Shared Unix orphan reaper unit & behavioral tests (#3967, #6097)
+    // =========================================================================
+
     #[test]
-    #[cfg(unix)]
-    fn kill_pattern_escalating_force_kills_sigterm_ignorer() {
-        use std::time::Duration;
-
-        let uid = std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .unwrap_or_default();
-        let uid = uid.trim().to_string();
-
-        // Unique marker in the command line so pgrep -f matches only this child.
-        let marker = format!("freenet-doctor-test-{}", std::process::id());
-        // `trap '' TERM` makes the child ignore SIGTERM entirely; it only dies on
-        // SIGKILL. The marker is embedded in the script text (a `:` no-op with the
-        // marker as an argument) so it is unambiguously part of the command line
-        // `pgrep -f` inspects, regardless of how the OS reports argv[0].
-        // Trailing `; :` defeats the shell's exec-the-last-command optimization,
-        // so the trap-installing `sh` stays the live process (an exec would
-        // replace it with bare `sleep`, dropping both the TERM trap and the
-        // marker from argv).
-        let mut child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("trap '' TERM; : {marker}; sleep 60; :"))
-            .spawn()
-            .expect("spawn sigterm-ignoring child");
-
-        // Give it a moment to install the trap and be visible to pgrep.
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(
-            !pids_matching(&uid, &marker).is_empty(),
-            "test child must be discoverable via pgrep -f before reaping"
-        );
-
-        // Short grace window (2s) keeps the test fast; the child ignores SIGTERM
-        // so escalation to SIGKILL is the only thing that can reap it.
-        let escalated = kill_pattern_escalating(&uid, &marker, 2);
-
+    fn ps_table_and_candidate_selection_spares_non_orphans_and_custom_instances_6097() {
+        let ps_output = "\
+  501  1001     1 /Applications/Freenet.app/Contents/MacOS/freenet-bin network
+  501  1002     1 /Users/Jane Doe/Freenet.app/Contents/MacOS/freenet-bin network
+  501  1003     1 /usr/local/bin/freenet network --public-network-address 1.2.3.4
+  501  1004   420 /Applications/Freenet.app/Contents/MacOS/freenet-bin network
+  502  1005     1 /usr/local/bin/freenet network
+  501  1006     1 grep -i freenet network /var/log/syslog
+  501  1007     1 /bin/sh -c echo freenet network
+  501  1008     1 /usr/local/bin/freenet network --ws-api-port 7530
+  501  1009     1 /usr/local/bin/freenet network --ws-api-port=7530
+  501  1010     1 /usr/local/bin/freenet network --config-dir /var/lib/freenet-hosted
+  501  1011     1 /usr/local/bin/freenet network --data-dir=/var/lib/freenet-hosted
+  501  1012     1 /usr/local/bin/freenet-helper network
+  501  1013     1 /usr/local/bin/freenet network-tools
+  501  1014     1 /Applications/Freenet.app/Contents/MacOS/freenet-bin -psn_0_12345 network
+  501  1015     1 /Applications/Freenet.app/Contents/MacOS/freenet-bin -AppleLanguages (en) network
+  501  1016     1 /Applications/Freenet.app/Contents/MacOS/freenet-bin -AppleFoo network
+  501  9999     1 /usr/local/bin/freenet network
+  501     1     1 /usr/local/bin/freenet network
+malformed line without numbers
+";
+        let rows = parse_ps_table(ps_output);
+        assert_eq!(rows.len(), 18);
         assert_eq!(
-            escalated, 1,
-            "the SIGTERM-ignoring child must be counted as a force-killed survivor"
+            rows[1].command,
+            "/Users/Jane Doe/Freenet.app/Contents/MacOS/freenet-bin network"
         );
-        assert!(
-            pids_matching(&uid, &marker).is_empty(),
-            "the SIGTERM-ignoring child must be gone after SIGKILL escalation"
+
+        let selected = select_orphan_candidates(&rows, 501, 9999);
+        assert_eq!(
+            selected,
+            vec![1001, 1002, 1003, 1014, 1015],
+            "only current-UID, PPID==1, non-self, non-PID-1, default-instance freenet/freenet-bin network orphans (including macOS -psn_/-Apple* flags) may be selected"
         );
-        // Reap the zombie so we don't leak it.
-        child.wait().ok();
     }
 
-    // Complementary case: a child that exits promptly on SIGTERM must be reaped
-    // WITHOUT escalation (escalated count == 0), confirming we don't SIGKILL
-    // (or miscount) a well-behaved process that drains on the polite signal.
     #[test]
-    #[cfg(unix)]
-    fn kill_pattern_escalating_no_escalation_for_graceful_exit() {
+    fn linux_proc_safety_helpers_detect_custom_env_and_systemd_services_6097() {
+        assert!(!environ_has_custom_instance_var(
+            b"HOME=/home/ian\0PATH=/usr/bin\0"
+        ));
+        assert!(!environ_has_custom_instance_var(
+            b"WS_API_PORT=\0CONFIG_DIR=\0"
+        ));
+        assert!(environ_has_custom_instance_var(
+            b"HOME=/home/ian\0WS_API_PORT=7530\0"
+        ));
+        assert!(environ_has_custom_instance_var(
+            b"CONFIG_DIR=/var/lib/freenet-hosted\0"
+        ));
+        assert!(environ_has_custom_instance_var(
+            b"DATA_DIR=/var/lib/freenet-hosted\0"
+        ));
+
+        let cgroup = "0::/system.slice/freenet-hosted.service\n";
+        assert_eq!(cgroup_service_units(cgroup), vec!["freenet-hosted.service"]);
+        assert_eq!(
+            cgroup_service_units("0::/user.slice/user-1000.slice/session-1.scope\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(parse_systemctl_main_pid("MainPID=4242\n"), Some(4242));
+        assert_eq!(parse_systemctl_main_pid("MainPID=0\n"), Some(0));
+        assert_eq!(parse_systemctl_main_pid("unrelated\n"), None);
+    }
+
+    #[test]
+    fn ps_verify_output_and_comm_zombie_helpers_handle_macos_and_linux_6097() {
+        let mac_info = parse_ps_verify_output(
+            "  501     1 Ss   /Users/Jane Doe/Freenet.app/Contents/MacOS/freenet-bin\n",
+            "/Users/Jane Doe/Freenet.app/Contents/MacOS/freenet-bin network\n",
+            Some("Mon Dec 21 12:00:00 2026".to_string()),
+        )
+        .expect("parse macOS full-path comm with spaces");
+        assert_eq!(mac_info.uid, 501);
+        assert_eq!(mac_info.ppid, 1);
+        assert_eq!(mac_info.stat, "Ss");
+        assert!(is_freenet_comm(&mac_info.comm));
+        assert!(!is_zombie_stat(&mac_info.stat));
+        assert!(is_verified_live_orphan(&mac_info, 501));
+        assert!(is_same_verified_orphan(
+            &mac_info,
+            501,
+            Some("Mon Dec 21 12:00:00 2026")
+        ));
+        assert!(!is_same_verified_orphan(
+            &mac_info,
+            501,
+            Some("Mon Dec 21 12:05:00 2026")
+        ));
+
+        let linux_info = parse_ps_verify_output(
+            "1000 1 Ssl freenet\n",
+            "/usr/local/bin/freenet network\n",
+            None,
+        )
+        .expect("parse Linux comm");
+        assert!(is_verified_live_orphan(&linux_info, 1000));
+        assert!(!is_verified_live_orphan(&linux_info, 1001));
+
+        let custom_cmd = parse_ps_verify_output(
+            "1000 1 Ssl freenet\n",
+            "/usr/local/bin/freenet network --ws-api-port 7530\n",
+            None,
+        )
+        .expect("parse custom cmd");
+        assert!(!is_verified_live_orphan(&custom_cmd, 1000));
+
+        let zombie = parse_ps_verify_output(
+            "1000 1 Z+ freenet\n",
+            "/usr/local/bin/freenet network\n",
+            None,
+        )
+        .expect("parse zombie");
+        assert!(is_zombie_stat(&zombie.stat));
+        assert!(!is_verified_live_orphan(&zombie, 1000));
+
+        assert!(is_freenet_comm("freenet"));
+        assert!(is_freenet_comm("freenet-bin"));
+        assert!(is_freenet_comm(
+            "/Applications/Freenet.app/Contents/MacOS/freenet-bin"
+        ));
+        assert!(!is_freenet_comm("freenet-helper"));
+        assert!(!is_freenet_comm("/bin/sh"));
+        assert!(!is_freenet_comm("python3"));
+        assert!(!is_freenet_comm(""));
+    }
+
+    #[test]
+    fn orphan_reaper_state_machine_enforces_stop_note_order_pid_reuse_and_quit_6097() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
         use std::time::Duration;
 
-        let uid = std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .unwrap_or_default();
-        let uid = uid.trim().to_string();
+        #[derive(Clone)]
+        enum MockBehavior {
+            GracefulOnTerm,
+            IgnoreTermDieOnKill,
+            ReusePidAfterTerm,
+            /// Stays identical through the entire grace loop, then recycles
+            /// right before the pre-SIGKILL re-verification with a new `lstart`
+            /// (same binary name `freenet-bin network`).
+            ReuseSameNameBeforeSigkill {
+                inspect_calls_before_reuse: usize,
+            },
+        }
 
-        let marker = format!("freenet-doctor-graceful-{}", std::process::id());
-        // No TERM trap: default disposition terminates the process on SIGTERM.
+        struct MockOps {
+            rows: Option<Vec<PsRow>>,
+            infos: RefCell<HashMap<u32, Option<PsProcessInfo>>>,
+            behaviors: HashMap<u32, MockBehavior>,
+            inspect_counts: RefCell<HashMap<u32, usize>>,
+            events: RefCell<Vec<String>>,
+            abort_after_sleeps: Option<usize>,
+            sleep_count: RefCell<usize>,
+        }
+
+        impl OrphanReapOps for MockOps {
+            fn list_processes(&self) -> Option<Vec<PsRow>> {
+                self.rows.clone()
+            }
+            fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
+                let count = {
+                    let mut m = self.inspect_counts.borrow_mut();
+                    let c = m.entry(pid).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                if let Some(MockBehavior::ReuseSameNameBeforeSigkill {
+                    inspect_calls_before_reuse,
+                }) = self.behaviors.get(&pid)
+                {
+                    if count > *inspect_calls_before_reuse {
+                        return Some(PsProcessInfo {
+                            uid: 501,
+                            ppid: 1,
+                            stat: "S".into(),
+                            comm: "/Applications/Freenet.app/Contents/MacOS/freenet-bin".into(),
+                            command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network"
+                                .into(),
+                            lstart: Some("Mon Dec 21 12:05:00 2026".into()),
+                        });
+                    }
+                }
+                self.infos.borrow().get(&pid).cloned().flatten()
+            }
+            fn send_sigterm(&self, pid: u32) -> bool {
+                self.events.borrow_mut().push(format!("TERM:{pid}"));
+                match self.behaviors.get(&pid) {
+                    Some(MockBehavior::GracefulOnTerm) => {
+                        self.infos.borrow_mut().insert(pid, None);
+                    }
+                    Some(MockBehavior::ReusePidAfterTerm) => {
+                        self.infos.borrow_mut().insert(
+                            pid,
+                            Some(PsProcessInfo {
+                                uid: 501,
+                                ppid: 1,
+                                stat: "S".to_string(),
+                                comm: "/usr/bin/python3".to_string(),
+                                command: "/usr/bin/python3 server.py".to_string(),
+                                lstart: Some("Mon Dec 21 12:01:00 2026".to_string()),
+                            }),
+                        );
+                    }
+                    Some(
+                        MockBehavior::IgnoreTermDieOnKill
+                        | MockBehavior::ReuseSameNameBeforeSigkill { .. },
+                    )
+                    | None => {}
+                }
+                true
+            }
+            fn send_sigkill(&self, pid: u32) -> bool {
+                self.events.borrow_mut().push(format!("KILL:{pid}"));
+                self.infos.borrow_mut().insert(pid, None);
+                true
+            }
+            fn record_deliberate_stop(&self, pid: u32) {
+                self.events.borrow_mut().push(format!("NOTE:{pid}"));
+            }
+            fn sleep_step(&self, _duration: Duration) {
+                *self.sleep_count.borrow_mut() += 1;
+            }
+            fn should_abort(&self) -> bool {
+                self.abort_after_sleeps
+                    .is_some_and(|n| *self.sleep_count.borrow() >= n)
+            }
+        }
+
+        let make_info = |comm: &str, command: &str| PsProcessInfo {
+            uid: 501,
+            ppid: 1,
+            stat: "S".into(),
+            comm: comm.into(),
+            command: command.into(),
+            lstart: Some("Mon Dec 21 12:00:00 2026".into()),
+        };
+
+        // Case 1: Fail-open when ps fails.
+        let fail_open = MockOps {
+            rows: None,
+            infos: RefCell::new(HashMap::new()),
+            behaviors: HashMap::new(),
+            inspect_counts: RefCell::new(HashMap::new()),
+            events: RefCell::new(Vec::new()),
+            abort_after_sleeps: None,
+            sleep_count: RefCell::new(0),
+        };
+        assert_eq!(
+            reap_orphan_freenet_processes_with_ops(
+                &fail_open,
+                501,
+                999,
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+                Duration::from_millis(200),
+            ),
+            ReapSummary::default()
+        );
+        assert!(fail_open.events.borrow().is_empty());
+
+        // Case 2: Mixed victims — graceful exit (2001), SIGTERM ignorer (2002),
+        // PID reused by python3 during grace wait (2003), spoofed argv comm
+        // mismatch (2004), and post-grace-loop PID reuse by a new freenet-bin
+        // with different `lstart` right before SIGKILL (2005).
+        let rows = vec![
+            PsRow {
+                uid: 501,
+                pid: 2001,
+                ppid: 1,
+                command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
+            },
+            PsRow {
+                uid: 501,
+                pid: 2002,
+                ppid: 1,
+                command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
+            },
+            PsRow {
+                uid: 501,
+                pid: 2003,
+                ppid: 1,
+                command: "/usr/local/bin/freenet network".into(),
+            },
+            PsRow {
+                uid: 501,
+                pid: 2004,
+                ppid: 1,
+                command: "/usr/local/bin/freenet network".into(),
+            },
+            PsRow {
+                uid: 501,
+                pid: 2005,
+                ppid: 1,
+                command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
+            },
+        ];
+        let mut infos = HashMap::new();
+        infos.insert(
+            2001,
+            Some(make_info(
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin",
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin network",
+            )),
+        );
+        infos.insert(
+            2002,
+            Some(make_info(
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin",
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin network",
+            )),
+        );
+        infos.insert(
+            2003,
+            Some(make_info("freenet", "/usr/local/bin/freenet network")),
+        );
+        // 2004 spoofed argv[0] — actual executable comm is python3, so must be skipped.
+        infos.insert(
+            2004,
+            Some(make_info("python3", "/usr/local/bin/freenet network")),
+        );
+        infos.insert(
+            2005,
+            Some(make_info(
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin",
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin network",
+            )),
+        );
+        let mut behaviors = HashMap::new();
+        behaviors.insert(2001, MockBehavior::GracefulOnTerm);
+        behaviors.insert(2002, MockBehavior::IgnoreTermDieOnKill);
+        behaviors.insert(2003, MockBehavior::ReusePidAfterTerm);
+        // 1 initial inspect + 3 grace-step inspects = 4; on the 5th inspect
+        // (right before SIGKILL), 2005's lstart changes.
+        behaviors.insert(
+            2005,
+            MockBehavior::ReuseSameNameBeforeSigkill {
+                inspect_calls_before_reuse: 4,
+            },
+        );
+
+        let ops = MockOps {
+            rows: Some(rows.clone()),
+            infos: RefCell::new(infos),
+            behaviors,
+            inspect_counts: RefCell::new(HashMap::new()),
+            events: RefCell::new(Vec::new()),
+            abort_after_sleeps: None,
+            sleep_count: RefCell::new(0),
+        };
+        let summary = reap_orphan_freenet_processes_with_ops(
+            &ops,
+            501,
+            999,
+            Duration::from_millis(600),
+            Duration::from_millis(400),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            summary,
+            ReapSummary {
+                launchd_query_failed: false,
+                signaled: 4,
+                escalated: 1,
+                aborted: false,
+            }
+        );
+        assert_eq!(
+            *ops.events.borrow(),
+            vec![
+                "NOTE:2001",
+                "TERM:2001",
+                "NOTE:2002",
+                "TERM:2002",
+                "NOTE:2003",
+                "TERM:2003",
+                "NOTE:2005",
+                "TERM:2005",
+                "KILL:2002",
+            ],
+            "QUIC stop note must precede each SIGTERM; 2004 (wrong comm) must be skipped; 2003 and 2005 (PID reused) must NOT receive SIGKILL; only 2002 must escalate to SIGKILL"
+        );
+
+        // Case 3: Tray Quit aborts grace wait promptly without sending SIGKILL.
+        let mut abort_infos = HashMap::new();
+        abort_infos.insert(
+            2002,
+            Some(make_info(
+                "freenet-bin",
+                "/Applications/Freenet.app/Contents/MacOS/freenet-bin network",
+            )),
+        );
+        let mut abort_behaviors = HashMap::new();
+        abort_behaviors.insert(2002, MockBehavior::IgnoreTermDieOnKill);
+        let abort_ops = MockOps {
+            rows: Some(vec![rows[1].clone()]),
+            infos: RefCell::new(abort_infos),
+            behaviors: abort_behaviors,
+            inspect_counts: RefCell::new(HashMap::new()),
+            events: RefCell::new(Vec::new()),
+            abort_after_sleeps: Some(1),
+            sleep_count: RefCell::new(0),
+        };
+        let abort_summary = reap_orphan_freenet_processes_with_ops(
+            &abort_ops,
+            501,
+            999,
+            Duration::from_secs(12),
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            abort_summary,
+            ReapSummary {
+                launchd_query_failed: false,
+                signaled: 1,
+                escalated: 0,
+                aborted: true,
+            }
+        );
+        assert_eq!(*abort_ops.sleep_count.borrow(), 1);
+        assert_eq!(*abort_ops.events.borrow(), vec!["NOTE:2002", "TERM:2002"]);
+    }
+
+    #[test]
+    fn linux_protection_decision_protects_env_systemd_and_fail_safe_errors_6097() {
+        let my_cg = "0::/user.slice/user-1000.slice/session-1.scope\n";
+        let other_cg = "0::/system.slice/freenet-hosted.service\n";
+        let clean_env = b"HOME=/home/ian\0PATH=/usr/bin\0";
+
+        // Unreadable environ -> fail safe (protected)
+        assert!(linux_protection_decision(
+            1234,
+            None,
+            Some(my_cg),
+            my_cg,
+            |_| unreachable!("must short-circuit before systemctl")
+        ));
+
+        // Custom env vars -> protected
+        for env in [
+            b"WS_API_PORT=7510\0".as_slice(),
+            b"CONFIG_DIR=/var/lib/freenet-hosted\0".as_slice(),
+            b"DATA_DIR=/srv/freenet/data\0".as_slice(),
+        ] {
+            assert!(linux_protection_decision(
+                1234,
+                Some(env),
+                Some(my_cg),
+                my_cg,
+                |_| unreachable!("must short-circuit on custom env var")
+            ));
+        }
+
+        // Empty custom env var -> NOT protected by env
+        assert!(!linux_protection_decision(
+            1234,
+            Some(b"WS_API_PORT=\0HOME=/home/ian\0"),
+            Some(my_cg),
+            my_cg,
+            |_| unreachable!("same cgroup must not query systemctl")
+        ));
+
+        // Unreadable or empty cgroup -> fail safe (protected)
+        assert!(linux_protection_decision(
+            1234,
+            Some(clean_env),
+            None,
+            my_cg,
+            |_| unreachable!()
+        ));
+        assert!(linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(""),
+            my_cg,
+            |_| unreachable!()
+        ));
+
+        // Different cgroup, live MainPID == pid -> protected
+        let mut queried = Vec::new();
+        assert!(linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(other_cg),
+            my_cg,
+            |unit| {
+                queried.push(unit.to_string());
+                Ok(Some(1234))
+            }
+        ));
+        assert_eq!(queried, vec!["freenet-hosted.service"]);
+
+        // Different cgroup, stopped unit (MainPID=0) -> NOT protected
+        assert!(!linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(other_cg),
+            my_cg,
+            |_| Ok(Some(0))
+        ));
+
+        // Different cgroup, different MainPID -> NOT protected
+        assert!(!linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(other_cg),
+            my_cg,
+            |_| Ok(Some(9999))
+        ));
+
+        // systemctl failure / timeout -> fail safe (protected)
+        assert!(linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(other_cg),
+            my_cg,
+            |_| Err(())
+        ));
+
+        // Unparseable systemctl output -> fail safe (protected)
+        assert!(linux_protection_decision(
+            1234,
+            Some(clean_env),
+            Some(other_cg),
+            my_cg,
+            |_| Ok(None)
+        ));
+    }
+
+    #[test]
+    fn orphan_reaper_state_machine_abort_and_failsafe_branches_6097() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        struct BranchMockOps {
+            rows: Vec<PsRow>,
+            infos: RefCell<HashMap<u32, Option<PsProcessInfo>>>,
+            sigterm_result: bool,
+            abort_after_sigterms: Option<usize>,
+            abort_on_post_kill_sleep: bool,
+            sigterms_seen: RefCell<usize>,
+            sleeps_seen: RefCell<usize>,
+            events: RefCell<Vec<String>>,
+        }
+
+        impl OrphanReapOps for BranchMockOps {
+            fn list_processes(&self) -> Option<Vec<PsRow>> {
+                Some(self.rows.clone())
+            }
+            fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
+                self.infos.borrow().get(&pid).cloned().flatten()
+            }
+            fn record_deliberate_stop(&self, pid: u32) {
+                self.events.borrow_mut().push(format!("NOTE:{pid}"));
+            }
+            fn send_sigterm(&self, pid: u32) -> bool {
+                self.events.borrow_mut().push(format!("TERM:{pid}"));
+                *self.sigterms_seen.borrow_mut() += 1;
+                self.sigterm_result
+            }
+            fn send_sigkill(&self, pid: u32) -> bool {
+                self.events.borrow_mut().push(format!("KILL:{pid}"));
+                true
+            }
+            fn sleep_step(&self, _duration: Duration) {
+                *self.sleeps_seen.borrow_mut() += 1;
+            }
+            fn should_abort(&self) -> bool {
+                if let Some(n) = self.abort_after_sigterms {
+                    if *self.sigterms_seen.borrow() >= n {
+                        return true;
+                    }
+                }
+                self.abort_on_post_kill_sleep && *self.sleeps_seen.borrow() >= 1
+            }
+        }
+
+        let make_row = |pid| PsRow {
+            uid: 501,
+            pid,
+            ppid: 1,
+            command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".to_string(),
+        };
+        let make_info = |lstart: Option<&str>| PsProcessInfo {
+            uid: 501,
+            ppid: 1,
+            stat: "S".to_string(),
+            comm: "/Applications/Freenet.app/Contents/MacOS/freenet-bin".to_string(),
+            command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".to_string(),
+            lstart: lstart.map(str::to_string),
+        };
+
+        // (a) Abort between candidates: 2nd candidate must never receive SIGTERM.
+        let ops_a = BranchMockOps {
+            rows: vec![make_row(3001), make_row(3002)],
+            infos: RefCell::new(HashMap::from([
+                (3001, Some(make_info(Some("Mon Dec 21 12:00:00 2026")))),
+                (3002, Some(make_info(Some("Mon Dec 21 12:00:00 2026")))),
+            ])),
+            sigterm_result: true,
+            abort_after_sigterms: Some(1),
+            abort_on_post_kill_sleep: false,
+            sigterms_seen: RefCell::new(0),
+            sleeps_seen: RefCell::new(0),
+            events: RefCell::new(Vec::new()),
+        };
+        let sum_a = reap_orphan_freenet_processes_with_ops(
+            &ops_a,
+            501,
+            999,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            sum_a,
+            ReapSummary {
+                launchd_query_failed: false,
+                signaled: 1,
+                escalated: 0,
+                aborted: true
+            }
+        );
+        assert_eq!(*ops_a.events.borrow(), vec!["NOTE:3001", "TERM:3001"]);
+
+        // (b) Abort during post-SIGKILL wait with zero grace: escalated=1, aborted=true.
+        let ops_b = BranchMockOps {
+            rows: vec![make_row(3003)],
+            infos: RefCell::new(HashMap::from([(
+                3003,
+                Some(make_info(Some("Mon Dec 21 12:00:00 2026"))),
+            )])),
+            sigterm_result: true,
+            abort_after_sigterms: None,
+            abort_on_post_kill_sleep: true,
+            sigterms_seen: RefCell::new(0),
+            sleeps_seen: RefCell::new(0),
+            events: RefCell::new(Vec::new()),
+        };
+        let sum_b = reap_orphan_freenet_processes_with_ops(
+            &ops_b,
+            501,
+            999,
+            Duration::ZERO,
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            sum_b,
+            ReapSummary {
+                launchd_query_failed: false,
+                signaled: 1,
+                escalated: 1,
+                aborted: true
+            }
+        );
+        assert_eq!(*ops_b.sleeps_seen.borrow(), 1);
+        assert_eq!(
+            *ops_b.events.borrow(),
+            vec!["NOTE:3003", "TERM:3003", "KILL:3003"]
+        );
+
+        // (c) send_sigterm returns false -> not counted as signaled, no SIGKILL.
+        let ops_c = BranchMockOps {
+            rows: vec![make_row(3004)],
+            infos: RefCell::new(HashMap::from([(
+                3004,
+                Some(make_info(Some("Mon Dec 21 12:00:00 2026"))),
+            )])),
+            sigterm_result: false,
+            abort_after_sigterms: None,
+            abort_on_post_kill_sleep: false,
+            sigterms_seen: RefCell::new(0),
+            sleeps_seen: RefCell::new(0),
+            events: RefCell::new(Vec::new()),
+        };
+        let sum_c = reap_orphan_freenet_processes_with_ops(
+            &ops_c,
+            501,
+            999,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(200),
+        );
+        assert_eq!(sum_c, ReapSummary::default());
+        assert_eq!(*ops_c.events.borrow(), vec!["NOTE:3004", "TERM:3004"]);
+
+        // (d) Missing initial lstart (`None`) -> fail safe: SIGTERM sent, SIGKILL skipped.
+        let ops_d = BranchMockOps {
+            rows: vec![make_row(3005)],
+            infos: RefCell::new(HashMap::from([(3005, Some(make_info(None)))])),
+            sigterm_result: true,
+            abort_after_sigterms: None,
+            abort_on_post_kill_sleep: false,
+            sigterms_seen: RefCell::new(0),
+            sleeps_seen: RefCell::new(0),
+            events: RefCell::new(Vec::new()),
+        };
+        let sum_d = reap_orphan_freenet_processes_with_ops(
+            &ops_d,
+            501,
+            999,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            sum_d,
+            ReapSummary {
+                launchd_query_failed: false,
+                signaled: 1,
+                escalated: 0,
+                aborted: false
+            }
+        );
+        assert_eq!(*ops_d.events.borrow(), vec!["NOTE:3005", "TERM:3005"]);
+    }
+
+    // Real-OS integration check for the `ps` invocations used by
+    // `UnixOrphanReapOps`: verifies the exact CLI flags work against this
+    // platform's `ps` binary (Linux procps and macOS BSD ps) and parse the
+    // current test process cleanly.
+    #[test]
+    #[cfg(unix)]
+    fn unix_orphan_reaper_real_ps_queries_parse_current_process_6097() {
+        let tmp = tempfile::tempdir().unwrap();
+        let never = || false;
+        let ops = UnixOrphanReapOps::new(tmp.path(), &never);
+        let my_pid = std::process::id();
+        // SAFETY: `libc::getuid` is always safe and returns the current real UID.
+        let my_uid = unsafe { libc::getuid() };
+
+        let rows = ops
+            .list_processes()
+            .expect("real `ps -A -ww -o uid= -o pid= -o ppid= -o command=` must succeed");
+        let me = rows
+            .iter()
+            .find(|r| r.pid == my_pid)
+            .expect("current test PID must appear in real ps table");
+        assert_eq!(me.uid, my_uid);
+        assert!(!me.command.is_empty());
+
+        let info = ops
+            .inspect_pid_ps(my_pid)
+            .expect("real `ps -ww -o ... -p <self>` must succeed and parse");
+        assert_eq!(info.uid, my_uid);
+        assert!(!info.stat.is_empty());
+        assert!(!info.comm.is_empty());
+        assert!(!info.command.is_empty());
+        assert!(
+            info.lstart.as_deref().is_some_and(|s| !s.is_empty()),
+            "real `ps -o lstart=` must yield a non-empty timestamp for PID reuse checks"
+        );
+        // Also exercise the full `OrphanReapOps::inspect_pid` path (including
+        // the Linux `/proc/<pid>/environ` and `/proc/<pid>/cgroup` guard).
+        let has_custom_env = ["WS_API_PORT", "CONFIG_DIR", "DATA_DIR"]
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
+        let guarded = ops.inspect_pid(my_pid);
+        if has_custom_env {
+            #[cfg(target_os = "linux")]
+            assert!(
+                guarded.is_none(),
+                "current process with custom env var must be protected on Linux"
+            );
+        } else {
+            let guarded_info = guarded.expect(
+                "full inspect_pid on current test process (same cgroup, no custom env) must succeed",
+            );
+            assert_eq!(guarded_info.uid, my_uid);
+        }
+    }
+
+    // Behavioral regression for real OS signal escalation (#3967, #6097): a real
+    // Unix child that traps and ignores SIGTERM must be force-killed with
+    // SIGKILL via `reap_orphan_freenet_processes_with_ops` + `send_unix_signal`,
+    // while a child that exits cleanly on SIGTERM must not be escalated.
+    // Intentionally scoped to `self.child_pid` (instead of scanning the host
+    // process table) so running tests never signals a developer's own nodes.
+    #[cfg(unix)]
+    struct RealChildReapOps {
+        child_pid: u32,
+        self_uid: u32,
+    }
+
+    #[cfg(unix)]
+    impl OrphanReapOps for RealChildReapOps {
+        fn list_processes(&self) -> Option<Vec<PsRow>> {
+            Some(vec![PsRow {
+                uid: self.self_uid,
+                pid: self.child_pid,
+                ppid: 1,
+                command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
+            }])
+        }
+        fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
+            if pid != self.child_pid {
+                return None;
+            }
+            let pid_str = pid.to_string();
+            let lstart = std::process::Command::new("ps")
+                .env("LC_ALL", "C")
+                .args(["-o", "lstart=", "-p", &pid_str])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
+            let output = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid_str])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if stat.is_empty() {
+                return None;
+            }
+            Some(PsProcessInfo {
+                uid: self.self_uid,
+                ppid: 1,
+                stat,
+                comm: "/Applications/Freenet.app/Contents/MacOS/freenet-bin".into(),
+                command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
+                lstart,
+            })
+        }
+        fn send_sigterm(&self, pid: u32) -> bool {
+            send_unix_signal(pid, libc::SIGTERM)
+        }
+        fn send_sigkill(&self, pid: u32) -> bool {
+            send_unix_signal(pid, libc::SIGKILL)
+        }
+        fn record_deliberate_stop(&self, _pid: u32) {}
+        fn sleep_step(&self, duration: std::time::Duration) {
+            std::thread::sleep(duration);
+        }
+        fn should_abort(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn orphan_reaper_force_kills_real_sigterm_ignorer_6097() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
+
+        // SAFETY: `libc::getuid` is always safe and returns the current real UID.
+        let self_uid = unsafe { libc::getuid() };
+        // Use a ready-file handshake so the SIGTERM trap is guaranteed installed
+        // before signaling, and loop with short sleeps so no background `sleep`
+        // grandchild outlives the killed shell.
         let mut child = std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!(": {marker}; sleep 60; :"))
+            .arg(format!(
+                "trap '' TERM; : > '{}'; i=0; while [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done",
+                ready.display()
+            ))
+            .spawn()
+            .expect("spawn sigterm-ignoring child");
+        let child_pid = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            ready.exists(),
+            "child did not reach ready handshake in time"
+        );
+
+        let ops = RealChildReapOps {
+            child_pid,
+            self_uid,
+        };
+        let summary = reap_orphan_freenet_processes_with_ops(
+            &ops,
+            self_uid,
+            std::process::id(),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+        );
+        let status = child.wait().expect("reap test child");
+
+        assert_eq!(summary.signaled, 1);
+        assert_eq!(
+            summary.escalated, 1,
+            "SIGTERM-ignoring child must be escalated to SIGKILL"
+        );
+        assert!(!summary.aborted);
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "child must have been terminated by SIGKILL"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn orphan_reaper_no_escalation_for_real_graceful_exit_6097() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
+
+        // SAFETY: `libc::getuid` is always safe and returns the current real UID.
+        let self_uid = unsafe { libc::getuid() };
+        // `exec sleep 60` replaces the shell so SIGTERM terminates the process
+        // directly without leaving an orphaned sleep grandchild.
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(": > '{}'; exec sleep 60", ready.display()))
             .spawn()
             .expect("spawn graceful child");
+        let child_pid = child.id();
 
-        std::thread::sleep(Duration::from_millis(500));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(
-            !pids_matching(&uid, &marker).is_empty(),
-            "graceful test child must be discoverable before reaping"
+            ready.exists(),
+            "child did not reach ready handshake in time"
         );
 
-        let escalated = kill_pattern_escalating(&uid, &marker, 12);
+        // Negative real-OS comm guard check: `UnixOrphanReapOps::inspect_pid_ps`
+        // on our real `sleep` child must report a non-freenet `comm` so
+        // `is_freenet_comm` and `is_verified_live_orphan` reject it on real OS `ps`.
+        let real_ops = purge::UnixOrphanReapOps::new(tmp.path(), &|| false);
+        let real_info = real_ops
+            .inspect_pid_ps(child_pid)
+            .expect("real `ps` must inspect live test child");
+        assert!(
+            !is_freenet_comm(&real_info.comm),
+            "real child comm {:?} must not match freenet/freenet-bin",
+            real_info.comm
+        );
+        assert!(!is_verified_live_orphan(&real_info, self_uid));
+
+        let ops = RealChildReapOps {
+            child_pid,
+            self_uid,
+        };
+        let summary = reap_orphan_freenet_processes_with_ops(
+            &ops,
+            self_uid,
+            std::process::id(),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        );
+        let status = child.wait().expect("reap test child");
+
+        assert_eq!(summary.signaled, 1);
         assert_eq!(
-            escalated, 0,
-            "a child that exits on SIGTERM must not need SIGKILL escalation"
+            summary.escalated, 0,
+            "graceful child must exit on SIGTERM without SIGKILL escalation"
         );
+        assert!(!summary.aborted);
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "child must have exited from SIGTERM, not SIGKILL"
+        );
+    }
+
+    #[test]
+    fn tray_quit_requested_treats_disconnect_as_false_and_preserves_other_actions_6097() {
+        use super::super::tray::TrayAction;
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        // Disconnected channel (tray failed to initialize -> headless wrapper)
+        // must NOT be treated as Quit.
+        let (tx, rx) = std::sync::mpsc::channel::<TrayAction>();
+        drop(tx);
+        let pending = RefCell::new(VecDeque::new());
         assert!(
-            pids_matching(&uid, &marker).is_empty(),
-            "graceful child must be gone after SIGTERM"
+            !wrapper::tray_quit_requested((&rx, &pending)),
+            "disconnected tray channel must return false so headless wrapper keeps running"
         );
-        child.wait().ok();
+
+        // Non-Quit actions must be preserved in FIFO order while polling for Quit.
+        let (tx, rx) = std::sync::mpsc::channel::<TrayAction>();
+        let pending = RefCell::new(VecDeque::new());
+        tx.send(TrayAction::ViewLogs).unwrap();
+        tx.send(TrayAction::Stop).unwrap();
+        assert!(!wrapper::tray_quit_requested((&rx, &pending)));
+        assert!(matches!(
+            wrapper::next_tray_action(&rx, &pending),
+            Some(TrayAction::ViewLogs)
+        ));
+        assert!(matches!(
+            wrapper::next_tray_action(&rx, &pending),
+            Some(TrayAction::Stop)
+        ));
+        assert!(wrapper::next_tray_action(&rx, &pending).is_none());
+
+        // Quit must be detected immediately even after other queued actions.
+        tx.send(TrayAction::ViewLogs).unwrap();
+        tx.send(TrayAction::Quit).unwrap();
+        assert!(wrapper::tray_quit_requested((&rx, &pending)));
+    }
+
+    #[test]
+    fn drain_pre_spawn_tray_actions_honors_stop_order_and_drops_stale_restart_6097() {
+        use super::super::tray::TrayAction;
+        use std::collections::VecDeque;
+        use wrapper::{PreSpawnTrayOutcome, PreSpawnTrayPlan, drain_pre_spawn_tray_actions};
+
+        // [Quit] -> immediate Quit
+        let mut q = VecDeque::from([TrayAction::Quit]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Quit,
+                open_logs: false
+            }
+        );
+
+        // [Stop] -> stays stopped, no spawn
+        let mut q = VecDeque::from([TrayAction::Stop]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Stop,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [Start, Stop] -> user's last click was Stop; Start must NOT remain
+        // buffered to wake wait_while_stopped back up!
+        let mut q = VecDeque::from([TrayAction::Start, TrayAction::Stop]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Stop,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [Restart, Stop] -> stays stopped, Restart dropped
+        let mut q = VecDeque::from([TrayAction::Restart, TrayAction::Stop]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Stop,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [Stop, Start] -> proceeds to spawn, Stop superseded
+        let mut q = VecDeque::from([TrayAction::Stop, TrayAction::Start]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Proceed,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [Restart] -> proceeds to spawn without leaving Restart queued to
+        // SIGKILL the freshly spawned node
+        let mut q = VecDeque::from([TrayAction::Restart]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Proceed,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [ViewLogs, CheckUpdate] -> ViewLogs flagged, CheckUpdate preserved
+        let mut q = VecDeque::from([TrayAction::ViewLogs, TrayAction::CheckUpdate]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Proceed,
+                open_logs: true
+            }
+        );
+        assert_eq!(q.len(), 1);
+        assert!(matches!(q.pop_front(), Some(TrayAction::CheckUpdate)));
+
+        // [OpenDashboard, Stop] -> Stop clears OpenDashboard so browser does
+        // not open for a stopped node
+        let mut q = VecDeque::from([TrayAction::OpenDashboard, TrayAction::Stop]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Stop,
+                open_logs: false
+            }
+        );
+        assert!(q.is_empty());
+
+        // [OpenDashboard] -> preserved in pending to open after node spawns
+        let mut q = VecDeque::from([TrayAction::OpenDashboard]);
+        assert_eq!(
+            drain_pre_spawn_tray_actions(&mut q),
+            PreSpawnTrayPlan {
+                outcome: PreSpawnTrayOutcome::Proceed,
+                open_logs: false
+            }
+        );
+        assert_eq!(q.len(), 1);
+        assert!(matches!(q.pop_front(), Some(TrayAction::OpenDashboard)));
     }
 
     #[test]
@@ -5943,5 +7533,1282 @@ echo "RC=$?"
         assert!(ServiceCommand::Status { system: false }.needs_config_paths());
         assert!(ServiceCommand::Disable { system: false }.needs_config_paths());
         assert!(ServiceCommand::Enable { system: false }.needs_config_paths());
+    }
+
+    #[test]
+    fn sleep_interruptible_aborts_on_quit_and_preserves_other_actions_6097() {
+        use super::super::tray::TrayAction;
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::time::{Duration, Instant};
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pending = RefCell::new(VecDeque::new());
+        tx.send(TrayAction::Stop).unwrap();
+        tx.send(TrayAction::Quit).unwrap();
+
+        let start = Instant::now();
+        let continued = wrapper::sleep_interruptible(Duration::from_secs(5), Some((&rx, &pending)));
+        assert!(!continued, "Quit must interrupt sleep_interruptible");
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "Quit must abort immediately instead of sleeping 5s"
+        );
+        assert!(matches!(pending.borrow().front(), Some(TrayAction::Stop)));
+
+        // Non-Quit actions alone do not abort, and stay buffered.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let pending2 = RefCell::new(VecDeque::new());
+        tx2.send(TrayAction::ViewLogs).unwrap();
+        assert!(wrapper::sleep_interruptible(
+            Duration::from_millis(20),
+            Some((&rx2, &pending2))
+        ));
+        assert!(matches!(
+            pending2.borrow().front(),
+            Some(TrayAction::ViewLogs)
+        ));
+    }
+
+    #[test]
+    fn orphan_reaper_transient_ps_error_does_not_drop_live_victim_6097() {
+        use std::cell::RefCell;
+        use std::time::Duration;
+
+        struct GlitchyPollOps {
+            polls: RefCell<usize>,
+            events: RefCell<Vec<String>>,
+        }
+
+        impl OrphanReapOps for GlitchyPollOps {
+            fn list_processes(&self) -> Option<Vec<PsRow>> {
+                Some(vec![PsRow {
+                    uid: 501,
+                    pid: 4001,
+                    ppid: 1,
+                    command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
+                }])
+            }
+            fn inspect_pid(&self, pid: u32) -> Option<PsProcessInfo> {
+                if pid != 4001 {
+                    return None;
+                }
+                Some(PsProcessInfo {
+                    uid: 501,
+                    ppid: 1,
+                    stat: "S".into(),
+                    comm: "/Applications/Freenet.app/Contents/MacOS/freenet-bin".into(),
+                    command: "/Applications/Freenet.app/Contents/MacOS/freenet-bin network".into(),
+                    lstart: Some("Mon Dec 21 12:00:00 2026".into()),
+                })
+            }
+            fn poll_pid(&self, pid: u32) -> PidPollStatus {
+                let mut n = self.polls.borrow_mut();
+                *n += 1;
+                if *n == 1 {
+                    // First poll hits transient ps failure; must NOT count as Gone!
+                    PidPollStatus::TransientError
+                } else {
+                    match self.inspect_pid(pid) {
+                        Some(info) => PidPollStatus::Alive(info),
+                        None => PidPollStatus::Gone,
+                    }
+                }
+            }
+            fn send_sigterm(&self, pid: u32) -> bool {
+                self.events.borrow_mut().push(format!("TERM:{pid}"));
+                true
+            }
+            fn send_sigkill(&self, pid: u32) -> bool {
+                self.events.borrow_mut().push(format!("KILL:{pid}"));
+                true
+            }
+            fn record_deliberate_stop(&self, pid: u32) {
+                self.events.borrow_mut().push(format!("NOTE:{pid}"));
+            }
+            fn sleep_step(&self, _duration: Duration) {}
+            fn should_abort(&self) -> bool {
+                false
+            }
+        }
+
+        let ops = GlitchyPollOps {
+            polls: RefCell::new(0),
+            events: RefCell::new(Vec::new()),
+        };
+        let summary = reap_orphan_freenet_processes_with_ops(
+            &ops,
+            501,
+            999,
+            Duration::from_millis(400),
+            Duration::ZERO,
+            Duration::from_millis(200),
+        );
+        assert_eq!(
+            summary,
+            ReapSummary {
+                launchd_query_failed: false,
+                signaled: 1,
+                escalated: 1,
+                aborted: false,
+            }
+        );
+        assert_eq!(
+            *ops.events.borrow(),
+            vec!["NOTE:4001", "TERM:4001", "KILL:4001"]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn query_systemd_unit_main_pid_with_enforces_timeout_and_parses_output_6097() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let write_script = |name: &str, body: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        };
+
+        let ok_script = write_script("ok.sh", "echo MainPID=42");
+        assert_eq!(
+            query_systemd_unit_main_pid_with(
+                ok_script.as_os_str(),
+                "freenet.service",
+                Duration::from_secs(2)
+            ),
+            Ok(Some(42))
+        );
+
+        let fail_script = write_script("fail.sh", "exit 1");
+        assert_eq!(
+            query_systemd_unit_main_pid_with(
+                fail_script.as_os_str(),
+                "freenet.service",
+                Duration::from_secs(2)
+            ),
+            Err(())
+        );
+
+        let hang_script = write_script("hang.sh", "exec sleep 10");
+        let start = Instant::now();
+        assert_eq!(
+            query_systemd_unit_main_pid_with(
+                hang_script.as_os_str(),
+                "freenet.service",
+                Duration::from_millis(150)
+            ),
+            Err(())
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "wedged systemctl query must be killed at timeout, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn unix_orphan_reapers_do_not_use_broad_pkill_f_6097() {
+        let strip_comments = |s: &str| -> String {
+            s.lines()
+                .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let wrapper = include_str!("service/wrapper.rs");
+        let purge = include_str!("service/purge.rs");
+        assert!(
+            !strip_comments(wrapper).contains("pkill"),
+            "wrapper.rs must delegate Unix reaping to shared orphan reaper, not pkill (#6097)"
+        );
+        assert!(
+            !strip_comments(purge).contains("pkill"),
+            "purge.rs must use verified ps + libc::kill orphan reaping, not pkill (#6097)"
+        );
+    }
+
+    /// #6877 three-generation transition for the in-process wrapper (Windows
+    /// service wrapper and macOS DMG app-bundle wrapper):
+    /// `v0.2.178` (committed known-good) -> `v0.2.179` (under active probation
+    /// at `crash_count == 2`, hitting an "already in use" port-conflict loop) ->
+    /// `v0.2.180` (installed on the 12th exit / `consecutive_failures == 3` via
+    /// `PostStopEnv::SupervisedNoCrash`, testing both direct binary install exit 0
+    /// and macOS DMG staged-bundle exit 44).
+    #[test]
+    #[cfg(unix)]
+    fn in_process_wrapper_three_generation_port_conflict_recovery_preserves_probation() {
+        use crate::commands::rollback;
+        use crate::commands::update::{EXIT_CODE_BUNDLE_UPDATE_STAGED, classify_update_subprocess};
+        use std::os::unix::fs::PermissionsExt;
+
+        for (install_exit_code, expected_next) in [
+            (0, CrashLoopUpdateNext::RestartWrapper),
+            (
+                EXIT_CODE_BUNDLE_UPDATE_STAGED,
+                CrashLoopUpdateNext::ExitForBundleUpdater,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_dir = tmp.path().join("state");
+            let log_dir = tmp.path().join("logs");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            std::fs::create_dir_all(&log_dir).unwrap();
+
+            let v178_src = tmp.path().join("freenet-v0.2.178");
+            std::fs::write(&v178_src, b"#!/bin/sh\necho v0.2.178\n").unwrap();
+            let exe = tmp.path().join("freenet");
+            let env_capture = tmp.path().join("captured-env");
+            let post_var = rollback::POST_STOP_EXIT_CODE_ENV_VAR;
+
+            // v0.2.179 updater script: records whether FREENET_POST_STOP_EXIT_CODE
+            // is present in the environment and its exact value, replaces the
+            // binary on disk with v0.2.180 when exit_code == 0, and exits with
+            // install_exit_code (0 for Windows/CLI binary replace, 44 for macOS DMG).
+            let script = format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" != update ] || [ \"$2\" != --quiet ]; then\n\
+                     exit 99\n\
+                 fi\n\
+                 if [ \"${{{post_var}+present}}\" = present ]; then\n\
+                     printf 'present=1:val=%s' \"${{{post_var}}}\" > '{}'\n\
+                 else\n\
+                     printf 'present=0' > '{}'\n\
+                 fi\n\
+                 if [ {install_exit_code} -eq 0 ]; then\n\
+                     printf '#!/bin/sh\\necho v0.2.180\\n' > \"$0.new\"\n\
+                     chmod +x \"$0.new\"\n\
+                     mv \"$0.new\" \"$0\"\n\
+                 fi\n\
+                 exit {install_exit_code}\n",
+                env_capture.display(),
+                env_capture.display(),
+            );
+            std::fs::write(&exe, script).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Arm v0.2.179 under active probation over v0.2.178 with 2 crashes.
+            let (meta_178, prev_178) =
+                rollback::prepare_known_good_for_install_at(&state_dir, "0.2.178", &v178_src)
+                    .unwrap();
+            rollback::begin_probation_at(&state_dir, "0.2.179", &prev_178, &exe, &meta_178)
+                .unwrap();
+            let _ = rollback::handle_post_stop_at(&state_dir, "1", "0.2.179", None);
+            let _ = rollback::handle_post_stop_at(&state_dir, "1", "0.2.179", None);
+            assert_eq!(
+                rollback::read_unexpired_probation_at(&state_dir)
+                    .unwrap()
+                    .crash_count,
+                2
+            );
+
+            // Drive WrapperState through 12 "already in use" port-conflict exits
+            // (each consecutive_failures step takes 3 KillAndRetry attempts + 1 BackoffAndRelaunch).
+            let mut state = WrapperState::new();
+            let mut due_env = None;
+            for run_idx in 1..=12 {
+                let probation_active = rollback::read_unexpired_probation_at(&state_dir).is_some();
+                assert!(probation_active);
+                assert!(
+                    !is_probation_crash(1, true, probation_active),
+                    "run {run_idx}: port conflict must never be treated as a probation crash"
+                );
+                let action = next_wrapper_action(&mut state, 1, true, None, false);
+                if state.stuck_just_crossed {
+                    write_stuck_status_file(
+                        &log_dir,
+                        &StuckWrapperStatus::new(1, true, state.identical_failure_streak),
+                    );
+                }
+                if matches!(action, WrapperAction::BackoffAndRelaunch { .. }) {
+                    let wanted = crash_update_wanted(
+                        1,
+                        true,
+                        is_probation_crash(1, true, probation_active),
+                        state.consecutive_failures,
+                    );
+                    if run_idx < 12 {
+                        assert_eq!(
+                            wanted, None,
+                            "no update check before consecutive_failures == 3"
+                        );
+                    } else {
+                        due_env = wanted;
+                    }
+                }
+            }
+
+            assert_eq!(state.consecutive_failures, 3);
+            assert_eq!(due_env, Some(wrapper::PostStopEnv::SupervisedNoCrash));
+            assert!(
+                log_dir.join(STUCK_STATUS_FILE_NAME).exists(),
+                "stuck_status.json must be active before the periodic update rescues the loop"
+            );
+
+            // Spawn the real bounded update command (retrying ETXTBSY under parallel test forks).
+            let mut tries = 0;
+            let bounded = loop {
+                let started = std::time::Instant::now();
+                let res = spawn_update_command_until(&exe, &log_dir, due_env.unwrap(), || {
+                    started.elapsed() > std::time::Duration::from_secs(30)
+                });
+                match &res {
+                    BoundedUpdate::Finished(Err(e))
+                        if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 =>
+                    {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    BoundedUpdate::Finished(_) | BoundedUpdate::Stopped { .. } => break res,
+                }
+            };
+
+            let status = match bounded {
+                BoundedUpdate::Finished(res) => res,
+                BoundedUpdate::Stopped { .. } => panic!("update script timed out"),
+            };
+            let captured = std::fs::read_to_string(&env_capture).unwrap();
+            assert_eq!(
+                captured, "present=1:val=",
+                "in-process wrapper must pass empty FREENET_POST_STOP_EXIT_CODE on port-conflict update check"
+            );
+            let outcome = classify_update_subprocess(&status);
+            assert_eq!(crash_loop_update_next(Some(outcome)), expected_next);
+
+            // Causally feed the exact FREENET_POST_STOP_EXIT_CODE captured from
+            // the spawned updater subprocess into rollback::post_stop_status_from
+            // + handle_post_stop_at: had the wrapper passed "1", this call would
+            // trigger 3/3 rollback to v0.2.178 and wipe out active probation.
+            let captured_val = captured
+                .strip_prefix("present=1:val=")
+                .expect("FREENET_POST_STOP_EXIT_CODE must be present");
+            if let Some(code) = rollback::post_stop_status_from(Some(captured_val)) {
+                let _ = rollback::handle_post_stop_at(&state_dir, &code, "0.2.179", None);
+            }
+            let active =
+                rollback::read_unexpired_probation_at(&state_dir).expect("probation preserved");
+            assert_eq!(active.crash_count, 2);
+
+            // Probation remained at crash_count == 2, so chained install to v0.2.180
+            // preserves committed v0.2.178 as previous_version.
+            let (meta_180, prev_180) =
+                rollback::prepare_known_good_for_install_at(&state_dir, "0.2.179", &exe).unwrap();
+            assert_eq!(prev_180, "0.2.178");
+            rollback::begin_probation_at(&state_dir, "0.2.180", &prev_180, &exe, &meta_180)
+                .unwrap();
+        }
+    }
+
+    // ── #5228 wrapper SIGTERM/SIGINT vs unexpected child exit 0 tests ──
+
+    #[test]
+    fn test_wrapper_unexpected_exit_0_backs_off_and_relaunches() {
+        let mut state = WrapperState::new();
+        let expected_backoffs = [10u64, 20, 40, 80, 160, 300, 300];
+        for (idx, expected_secs) in expected_backoffs.iter().enumerate() {
+            let action = next_wrapper_action(&mut state, 0, false, None, false);
+            assert_eq!(
+                action,
+                WrapperAction::BackoffAndRelaunch {
+                    secs: *expected_secs
+                },
+                "unexpected child exit 0 #{idx} must back off and relaunch"
+            );
+            assert_eq!(state.consecutive_failures, (idx + 1) as u32);
+            assert_eq!(state.identical_failure_streak, 0);
+            assert!(state.last_failure_signature.is_none());
+            assert!(
+                !is_probation_crash(0, false, true),
+                "unexpected child exit 0 must never trigger probation rollback"
+            );
+            assert_eq!(
+                crash_update_wanted(0, false, false, state.consecutive_failures),
+                None,
+                "unexpected child exit 0 must never trigger crash-loop update"
+            );
+        }
+
+        // Advance to the give-up cap so a tight external SIGTERM loop cannot spin forever.
+        while state.consecutive_failures < WRAPPER_MAX_CONSECUTIVE_FAILURES {
+            let action = next_wrapper_action(&mut state, 0, false, None, false);
+            assert_eq!(
+                action,
+                WrapperAction::BackoffAndRelaunch {
+                    secs: WRAPPER_MAX_BACKOFF_SECS
+                }
+            );
+            assert_eq!(
+                crash_update_wanted(0, false, false, state.consecutive_failures),
+                None
+            );
+        }
+        assert_eq!(state.consecutive_failures, WRAPPER_MAX_CONSECUTIVE_FAILURES);
+
+        // Even if stderr happened to contain "already in use", exit 0 must never
+        // trigger KillAndRetry.
+        let mut pc_state = WrapperState::new();
+        let action = next_wrapper_action(&mut pc_state, 0, true, None, false);
+        assert_eq!(
+            action,
+            WrapperAction::BackoffAndRelaunch {
+                secs: WRAPPER_INITIAL_BACKOFF_SECS
+            }
+        );
+        assert_eq!(pc_state.port_conflict_kills, 0);
+    }
+
+    #[test]
+    fn test_wrapper_terminating_exits_for_any_exit_code() {
+        for exit_code in [
+            0,
+            1,
+            WRAPPER_EXIT_UPDATE_NEEDED,
+            WRAPPER_EXIT_ALREADY_RUNNING,
+            WRAPPER_EXIT_PORT_IN_USE,
+            101,
+        ] {
+            for is_port_conflict in [false, true] {
+                let mut state = WrapperState::new();
+                next_wrapper_action(&mut state, 1, false, None, false);
+                assert_eq!(state.identical_failure_streak, 1);
+
+                let action =
+                    next_wrapper_action(&mut state, exit_code, is_port_conflict, None, true);
+                assert_eq!(
+                    action,
+                    WrapperAction::Exit,
+                    "wrapper_terminating=true must Exit for exit_code={exit_code}, is_port_conflict={is_port_conflict}"
+                );
+                assert_eq!(state.identical_failure_streak, 0);
+                assert!(state.last_failure_signature.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_wrapper_unexpected_exit_0_after_healthy_run_resets_backoff() {
+        let mut state = WrapperState::new();
+        for _ in 0..3 {
+            assert!(matches!(
+                next_wrapper_action(&mut state, 0, false, None, false),
+                WrapperAction::BackoffAndRelaunch { .. }
+            ));
+        }
+        assert_eq!(state.consecutive_failures, 3);
+        assert_eq!(state.backoff_secs, 80);
+
+        note_child_runtime(&mut state, WRAPPER_MIN_HEALTHY_RUNTIME_SECS);
+        assert_eq!(state.consecutive_failures, 0);
+        assert_eq!(state.backoff_secs, WRAPPER_INITIAL_BACKOFF_SECS);
+
+        let action = next_wrapper_action(&mut state, 0, false, None, false);
+        assert_eq!(
+            action,
+            WrapperAction::BackoffAndRelaunch {
+                secs: WRAPPER_INITIAL_BACKOFF_SECS
+            }
+        );
+    }
+
+    #[test]
+    fn test_sleep_with_jitter_interruptible_wakes_on_shutdown_flag() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_bg = Arc::clone(&flag);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            flag_bg.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let res = sleep_with_jitter_interruptible_with_shutdown(4, None, &flag);
+        let elapsed = started.elapsed();
+        handle.join().unwrap();
+
+        assert!(
+            matches!(res, BackoffInterrupt::Quit),
+            "backoff sleep must return BackoffInterrupt::Quit when shutdown flag is set"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "backoff sleep must wake promptly on shutdown flag (took {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn test_sleep_interruptible_wakes_on_shutdown_flag() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_bg = Arc::clone(&flag);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            flag_bg.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let continued = sleep_interruptible_with_shutdown(Duration::from_secs(3), None, &flag);
+        let elapsed = started.elapsed();
+        handle.join().unwrap();
+
+        assert!(
+            !continued,
+            "sleep_interruptible must return false when shutdown flag is set"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "sleep_interruptible must wake promptly on shutdown flag (took {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn test_wait_for_network_ready_wakes_on_shutdown_flag() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let wait = |flag: &AtomicBool| {
+            wait_for_network_ready_inner_with_shutdown(
+                tmp.path(),
+                "nonexistent.invalid:1",
+                None,
+                flag,
+            )
+        };
+        assert!(!wait(&AtomicBool::new(true)), "stop requested beforehand");
+
+        let flag = AtomicBool::new(false);
+        let started = Instant::now();
+        let ready = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                flag.store(true, Ordering::Release);
+            });
+            wait(&flag)
+        });
+        assert!(!ready, "a stop during the wait must end it");
+        // Generous: a resolver can be slow to refuse the name. The full wait is 60s.
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the wait must end promptly (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stop_child_gracefully_sends_sigterm_without_sigkill_for_graceful_child() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
+        let term_marker = tmp.path().join("got_term");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                r#"trap 'touch "{}"; exit 0' TERM; touch "{}"; while :; do sleep 0.05; done"#,
+                term_marker.display(),
+                ready.display(),
+            ))
+            .spawn()
+            .expect("spawn graceful child");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "graceful child never became ready"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let started = Instant::now();
+        stop_child_gracefully(&mut child, tmp.path());
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "graceful child should exit promptly on SIGTERM (took {elapsed:?})"
+        );
+        assert!(
+            term_marker.exists(),
+            "child must receive SIGTERM and run its shutdown handler, not be immediately SIGKILLed"
+        );
+        let status = child.try_wait().expect("try_wait").expect("child reaped");
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(status.signal(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stop_child_gracefully_escalates_to_sigkill_when_sigterm_ignored() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                r#"trap '' TERM; touch "{}"; while :; do sleep 0.05; done"#,
+                ready.display(),
+            ))
+            .spawn()
+            .expect("spawn stubborn child");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "stubborn child never became ready"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let started = Instant::now();
+        stop_child_gracefully_with_timeout(&mut child, tmp.path(), Duration::from_millis(300));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(3),
+            "must wait the grace period then escalate to SIGKILL (took {elapsed:?})"
+        );
+        let status = child.try_wait().expect("try_wait").expect("child reaped");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+        let logs: String = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("wrapper"))
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .collect();
+        assert!(
+            logs.contains("sending SIGKILL"),
+            "wrapper log must record SIGKILL escalation, got: {logs:?}"
+        );
+    }
+
+    /// #5228: runs in a child process, so the handlers and the global flag do
+    /// not leak into other tests.
+    #[cfg(unix)]
+    #[test]
+    fn stop_signals_set_the_shutdown_flag_instead_of_killing_the_wrapper() {
+        const CHILD: &str = "FREENET_TEST_WRAPPER_SIGNAL_CHILD";
+        const NAME: &str = "commands::service::tests::stop_signals_set_the_shutdown_flag_instead_of_killing_the_wrapper";
+        if std::env::var_os(CHILD).is_some() {
+            install_wrapper_signal_handlers();
+            for sig in [libc::SIGTERM, libc::SIGINT] {
+                WRAPPER_SHUTDOWN_REQUESTED.store(false, std::sync::atomic::Ordering::Release);
+                // SAFETY: the handler installed above only stores to an atomic.
+                assert_eq!(unsafe { libc::raise(sig) }, 0);
+                assert!(wrapper_shutdown_requested(), "signal {sig} must set it");
+            }
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .output()
+            .expect("re-run this test in a child process");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{:?}\n{stdout}",
+            out.status
+        );
+    }
+
+    /// #5228: the handler only sets a flag, so a running `freenet update` must
+    /// watch it. Stopping one is not an update failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_request_ends_a_running_update_without_counting_a_failure() {
+        use crate::commands::update::{
+            UpdateCounterAction, classify_update_subprocess, update_counter_action,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("freenet");
+        let running = tmp.path().join("freenet.running");
+        // Written by a child, so no other test's fork can hold it open for
+        // writing and make running it fail with ETXTBSY.
+        let wrote = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(r##"printf '#!/bin/sh\n: > "$0.running"\nexec sleep 40\n' > "$1" && chmod +x "$1""##)
+            .arg("sh")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(wrote.success());
+
+        let flag = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !running.exists() && started.elapsed() < Duration::from_secs(15) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                flag.store(true, Ordering::Release);
+            });
+            spawn_update_command_with_shutdown(&exe, tmp.path(), PostStopEnv::Unset, &flag)
+        });
+        assert!(running.exists(), "the fake update never ran: {result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the update must be stopped, not waited for"
+        );
+        assert_eq!(
+            update_counter_action(classify_update_subprocess(&result)),
+            UpdateCounterAction::NoChange,
+            "{result:?}"
+        );
+    }
+
+    /// #5228: once the wrapper loop has ended by itself the tray stays, but it
+    /// must still answer Quit, a closed tray and a stop signal.
+    #[test]
+    fn the_tray_outlives_the_wrapper_loop_until_quit_or_stop() {
+        use crate::commands::tray::TrayAction;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+
+        for how in ["quit", "closed", "signal"] {
+            let (tx, rx) = mpsc::channel();
+            let flag = AtomicBool::new(false);
+            let (done_tx, done_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let flag = &flag;
+                scope.spawn(move || {
+                    hold_tray_until_quit(&rx, flag);
+                    done_tx.send(()).unwrap();
+                });
+                tx.send(TrayAction::Start).unwrap();
+                assert!(
+                    done_rx.recv_timeout(Duration::from_millis(400)).is_err(),
+                    "nothing asked the tray to go away yet ({how})"
+                );
+                match how {
+                    "quit" => tx.send(TrayAction::Quit).unwrap(),
+                    "closed" => drop(tx),
+                    _ => flag.store(true, Ordering::Release),
+                }
+                assert!(
+                    done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+                    "the tray must go away on {how}"
+                );
+            });
+        }
+    }
+
+    /// #5228: a stop signal that lands while `freenet update` runs must not be
+    /// answered by spawning a replacement wrapper that outlives the stop. The
+    /// executable does not exist, so any spawn attempt returns `false`.
+    #[test]
+    fn respawn_after_update_is_skipped_once_shutdown_is_requested() {
+        use std::sync::atomic::AtomicBool;
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("no-such-freenet");
+        let respawn = |stopping: bool| {
+            super::wrapper::spawn_new_wrapper_with_shutdown(
+                &missing,
+                tmp.path(),
+                &AtomicBool::new(stopping),
+            )
+        };
+        assert!(!respawn(false), "without a stop request it tries to spawn");
+        assert!(
+            respawn(true),
+            "with a stop request it must tell the caller to exit without spawning"
+        );
+    }
+
+    #[test]
+    fn test_wrapper_shutdown_signal_path_records_quic_stop_note_and_gates_post_exit() {
+        let src = include_str!("service/wrapper.rs");
+        let run_wrapper_body = quic_breaker_pin_body(src, "pub(super) fn run_wrapper(");
+        assert!(
+            run_wrapper_body.contains("install_wrapper_signal_handlers()"),
+            "run_wrapper must install Unix SIGTERM/SIGINT handlers (#5228)"
+        );
+
+        let run_wrapper_flat: String = run_wrapper_body.split_whitespace().collect();
+        assert!(
+            run_wrapper_flat.contains("cleanup_tx.send(()).ok();drop(status_tx);result"),
+            "cleanup must be signalled before the tray sees the wrapper thread end"
+        );
+
+        let loop_body = quic_breaker_pin_body(src, "fn run_wrapper_loop(");
+        let flat: String = loop_body
+            .split_whitespace()
+            .collect::<String>()
+            .replace(",)", ")");
+        // The tray outlives the loop only where nothing replaces this process:
+        // exit 43 and giving up. Holding after a respawn (or anywhere before
+        // the thread ends) would keep the single-instance lock from the
+        // replacement wrapper and leave no node running.
+        let hold = "ifletSome((action_rx,_))=tray{\
+                    hold_tray_until_quit(action_rx,&WRAPPER_SHUTDOWN_REQUESTED);}\
+                    returnOk(());}";
+        assert_eq!(flat.matches(hold).count(), 2);
+        assert_eq!(flat.matches("hold_tray_until_quit(").count(), 2);
+        assert!(!run_wrapper_flat.contains("hold_tray_until_quit("));
+        for before in [
+            r#"log_wrapper_event(log_dir,reason);#[cfg(any(target_os="windows",target_os="macos"))]"#,
+            r#"state.consecutive_failures));#[cfg(any(target_os="windows",target_os="macos"))]"#,
+        ] {
+            assert!(
+                flat.contains(&format!("{before}{hold}")),
+                "the tray must be held right after `{before}`"
+            );
+        }
+
+        let note = r#"#[cfg(target_os="macos")]freenet::record_quic_breaker_deliberate_stop(&quic_stop_note,child.id());"#;
+        let stop_at = flat
+            .find("stop_child_gracefully(&mutchild,log_dir);")
+            .expect("run_wrapper_loop must call stop_child_gracefully on wrapper shutdown");
+        assert!(
+            flat[..stop_at].ends_with(note),
+            "macOS QUIC breaker stop note must directly precede stop_child_gracefully"
+        );
+        assert!(
+            flat.contains("letwrapper_terminating=wrapper_shutdown_requested();"),
+            "run_wrapper_loop must sample wrapper_shutdown_requested() after child exit"
+        );
+        assert!(
+            flat.contains("!wrapper_terminating&&is_probation_crash("),
+            "probation crash update must be gated on !wrapper_terminating"
+        );
+        assert!(
+            flat.contains("!wrapper_terminating&&exit_code==WRAPPER_EXIT_UPDATE_NEEDED"),
+            "exit-42 update must be gated on !wrapper_terminating"
+        );
+        assert!(
+            flat.contains("next_wrapper_action(&mutstate,exit_code,is_port_conflict,update_succeeded,wrapper_terminating)"),
+            "next_wrapper_action must receive wrapper_terminating"
+        );
+    }
+
+    /// #5577: `parse_launchctl_list_pids` extracts live job PIDs from column 1
+    /// of macOS `launchctl list` output while ignoring `-` and PID <= 1, and
+    /// fails closed (`Err(())`) on empty or headerless output.
+    #[test]
+    #[cfg(unix)]
+    fn parse_launchctl_list_pids_extracts_live_pids_and_requires_header() {
+        let sample = "\
+PID\tStatus\tLabel\n\
+-\t0\tcom.apple.Finder\n\
+1\t0\tcom.apple.launchd\n\
+4242\t0\torg.freenet.node\n\
+5009\t-\tcom.user.custom-freenet\n\
+  7777   0   homebrew.mxcl.freenet\n\
+garbage line\n";
+        assert_eq!(
+            purge::parse_launchctl_list_pids(sample),
+            Ok(vec![4242, 5009, 7777])
+        );
+        assert_eq!(
+            purge::parse_launchctl_list_pids("PID\tStatus\tLabel\n"),
+            Ok(vec![])
+        );
+        assert_eq!(purge::parse_launchctl_list_pids(""), Err(()));
+        assert_eq!(purge::parse_launchctl_list_pids("   \n\n"), Err(()));
+        assert_eq!(
+            purge::parse_launchctl_list_pids("4242\t0\tno-header-present\n"),
+            Err(())
+        );
+    }
+
+    /// #5577: `macos_protection_decision` protects PIDs present in `launchctl list`
+    /// and fails safe (`true`) when `launchctl list` failed (`None`).
+    #[test]
+    #[cfg(unix)]
+    fn macos_protection_decision_spares_direct_launchd_and_fails_safe() {
+        assert!(purge::macos_protection_decision(5009, Some(&[4242, 5009])));
+        assert!(!purge::macos_protection_decision(5001, Some(&[4242, 5009])));
+        assert!(purge::macos_protection_decision(5001, None));
+    }
+
+    /// #5577: `query_launchctl_list_pids_with` handles large (>128 KiB) stdout
+    /// without pipe deadlock, non-zero exit, headerless exit-0 output, direct
+    /// hang timeout, and a child exiting while a descendant keeps stdout open.
+    #[test]
+    #[cfg(unix)]
+    fn query_launchctl_list_pids_with_handles_large_output_failure_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let write_exe = |name: &str, body: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let large_cmd = write_exe(
+            "launchctl_large",
+            "#!/bin/sh\n\
+             [ \"$1\" = \"list\" ] || exit 2\n\
+             printf 'PID\\tStatus\\tLabel\\n'\n\
+             i=0\n\
+             while [ \"$i\" -lt 3000 ]; do\n\
+               printf '-\\t0\\tcom.apple.placeholder.service.padding.entry.%05d\\n' \"$i\"\n\
+               i=$((i + 1))\n\
+             done\n\
+             printf '5009\\t0\\tcom.user.custom-freenet\\n'\n",
+        );
+        let pids = purge::query_launchctl_list_pids_with(
+            large_cmd.as_os_str(),
+            std::time::Duration::from_secs(5),
+        )
+        .expect("large launchctl output must succeed without pipe deadlock");
+        assert_eq!(pids, vec![5009]);
+
+        let fail_cmd = write_exe("launchctl_fail", "#!/bin/sh\nexit 1\n");
+        assert_eq!(
+            purge::query_launchctl_list_pids_with(
+                fail_cmd.as_os_str(),
+                std::time::Duration::from_secs(5),
+            ),
+            Err(())
+        );
+
+        let empty_cmd = write_exe("launchctl_empty", "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            purge::query_launchctl_list_pids_with(
+                empty_cmd.as_os_str(),
+                std::time::Duration::from_secs(5),
+            ),
+            Err(())
+        );
+
+        let hang_cmd = write_exe("launchctl_hang", "#!/bin/sh\nsleep 30\n");
+        let start = std::time::Instant::now();
+        assert_eq!(
+            purge::query_launchctl_list_pids_with(
+                hang_cmd.as_os_str(),
+                std::time::Duration::from_millis(200),
+            ),
+            Err(())
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "timed-out launchctl must be killed promptly"
+        );
+
+        // Child exits 0 immediately while a background descendant keeps stdout open;
+        // `recv_timeout` must enforce the deadline rather than blocking forever.
+        let leaky_cmd = write_exe(
+            "launchctl_leaky",
+            "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n'\nsleep 5 &\nexit 0\n",
+        );
+        let start2 = std::time::Instant::now();
+        assert_eq!(
+            purge::query_launchctl_list_pids_with(
+                leaky_cmd.as_os_str(),
+                std::time::Duration::from_millis(200),
+            ),
+            Err(())
+        );
+        assert!(
+            start2.elapsed() < std::time::Duration::from_secs(3),
+            "descendant holding stdout open must not bypass launchctl timeout"
+        );
+    }
+
+    /// #5577: `UnixOrphanReapOps::inspect_pid` actually invokes the macOS
+    /// `launchctl list` guard, sparing listed PIDs and failing safe with
+    /// `launchd_query_failed == true` when `launchctl` fails. Runs on every
+    /// Unix host so Linux CI type-checks and verifies the real macOS wiring.
+    #[test]
+    #[cfg(unix)]
+    fn unix_orphan_reap_ops_wires_macos_launchctl_guard() {
+        use purge::OrphanReapOps;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let my_pid = std::process::id();
+        let write_exe = |name: &str, body: String| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // 1. Listed in launchctl -> inspect_pid returns None (spared), query did not fail.
+        let listed = write_exe(
+            "lctl_listed",
+            format!(
+                "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n{my_pid}\\t0\\tcom.user.custom-freenet\\n'\n"
+            ),
+        );
+        let ops_listed = purge::UnixOrphanReapOps::with_macos_launchctl_cmd(
+            tmp.path(),
+            &|| false,
+            listed.as_os_str(),
+        );
+        ops_listed.begin_reap_phase();
+        assert!(
+            ops_listed.inspect_pid(my_pid).is_none(),
+            "PID listed in launchctl list must be spared by UnixOrphanReapOps::inspect_pid"
+        );
+        assert!(!ops_listed.launchd_query_failed());
+
+        // 2. Failing launchctl -> inspect_pid returns None AND sets launchd_query_failed.
+        let failed = write_exe("lctl_fail", "#!/bin/sh\nexit 1\n".to_string());
+        let ops_failed = purge::UnixOrphanReapOps::with_macos_launchctl_cmd(
+            tmp.path(),
+            &|| false,
+            failed.as_os_str(),
+        );
+        ops_failed.begin_reap_phase();
+        assert!(
+            ops_failed.inspect_pid(my_pid).is_none(),
+            "failing launchctl must fail safe and spare candidate"
+        );
+        assert!(ops_failed.launchd_query_failed());
+
+        // 3. Unlisted PID in valid launchctl output -> inspect_pid proceeds past
+        // the launchd guard (does not mark query failed).
+        let other_only = write_exe(
+            "lctl_other",
+            "#!/bin/sh\nprintf 'PID\\tStatus\\tLabel\\n999999\\t0\\torg.freenet.node\\n'\n"
+                .to_string(),
+        );
+        let ops_other = purge::UnixOrphanReapOps::with_macos_launchctl_cmd(
+            tmp.path(),
+            &|| false,
+            other_only.as_os_str(),
+        );
+        ops_other.begin_reap_phase();
+        assert!(
+            ops_other.inspect_pid(my_pid).is_some(),
+            "unlisted PID must pass through the macOS launchd guard to ps inspection"
+        );
+        assert!(!ops_other.launchd_query_failed());
+    }
+
+    /// #5577 (M2 regression): Rust Unix orphan reaper SIGTERM drain grace must
+    /// be 45s, matching systemd `TimeoutStopSec=45` and macOS
+    /// `ORPHAN_REAP_SIGTERM_GRACE_SECS=45` and leaving headroom past the 30s
+    /// default shutdown drain.
+    #[test]
+    #[cfg(unix)]
+    fn rust_orphan_reaper_sigterm_grace_is_45s_and_exceeds_30s_drain() {
+        assert_eq!(
+            purge::ORPHAN_REAP_SIGTERM_GRACE,
+            std::time::Duration::from_secs(45),
+            "ORPHAN_REAP_SIGTERM_GRACE must be 45s (#5577)"
+        );
+        // Pin against the Config default (30s) so raising the drain default
+        // without revisiting the reaper grace fails this test.
+        let default_drain = freenet::config::DEFAULT_SHUTDOWN_DRAIN_SECS;
+        assert!(
+            purge::ORPHAN_REAP_SIGTERM_GRACE > std::time::Duration::from_secs(default_drain),
+            "ORPHAN_REAP_SIGTERM_GRACE ({:?}) must exceed default shutdown drain ({default_drain}s)",
+            purge::ORPHAN_REAP_SIGTERM_GRACE
+        );
+    }
+
+    /// #5577 (M1, M4, M5 regression): in-process wrapper exit-43 orchestration
+    /// reaps orphans up to `WRAPPER_MAX_PORT_CONFLICT_KILLS` times, backs off
+    /// on `GuardFailed` or budget exhaustion without re-invoking the reaper,
+    /// aborts on tray Quit, defers cleanly (`Exit`) without an orphan, isolates
+    /// its retry counter from generic `port_conflict_kills`, and wires stuck-
+    /// streak persistence and status classification cleanly in `run_wrapper_loop`.
+    #[test]
+    fn wrapper_exit_43_orphan_reap_wiring_and_state_machine_5577() {
+        use wrapper::{
+            Exit43ReapOutcome, resolve_exit_43_action, should_persist_exit_43_streak,
+            stuck_status_for_exit,
+        };
+
+        // 1. Reaped -> RetryAfterOrphanReap; NoOrphan -> Exit; Aborted -> None.
+        let mut s = WrapperState::new();
+        assert_eq!(
+            resolve_exit_43_action(&mut s, || Exit43ReapOutcome::Reaped),
+            Some(WrapperAction::RetryAfterOrphanReap)
+        );
+        assert_eq!(s.exit_43_reap_attempts, 1);
+
+        let mut s_abort = WrapperState::new();
+        assert_eq!(
+            resolve_exit_43_action(&mut s_abort, || Exit43ReapOutcome::Aborted),
+            None,
+            "tray Quit abort during exit-43 reap must return None so loop exits cleanly"
+        );
+
+        let mut s_defer = WrapperState::new();
+        assert_eq!(
+            resolve_exit_43_action(&mut s_defer, || Exit43ReapOutcome::NoOrphan),
+            Some(WrapperAction::Exit)
+        );
+        assert_eq!(
+            s_defer.last_failure_signature,
+            Some(FailureSignature {
+                exit_code: WRAPPER_EXIT_ALREADY_RUNNING,
+                is_port_conflict: true,
+            })
+        );
+
+        // 2. GuardFailed (`launchctl list` error) -> BackoffAndRelaunch, NOT Exit!
+        let mut s_guard = WrapperState::new();
+        assert_eq!(
+            resolve_exit_43_action(&mut s_guard, || Exit43ReapOutcome::GuardFailed),
+            Some(WrapperAction::BackoffAndRelaunch { secs: 10 })
+        );
+        assert_eq!(s_guard.consecutive_failures, 1);
+
+        // 3. Separate counter: exhausting generic `port_conflict_kills` must NOT
+        // prevent exit 43 from attempting a reap or deferring cleanly without an orphan.
+        let mut s_sep = WrapperState::new();
+        s_sep.port_conflict_kills = WRAPPER_MAX_PORT_CONFLICT_KILLS;
+        let mut reap_called = false;
+        let action = resolve_exit_43_action(&mut s_sep, || {
+            reap_called = true;
+            Exit43ReapOutcome::NoOrphan
+        });
+        assert!(
+            reap_called,
+            "exit 43 must use its own reap budget independent of port_conflict_kills"
+        );
+        assert_eq!(action, Some(WrapperAction::Exit));
+
+        // 4. Budget exhaustion: 3 reaps, then 4th call skips closure and backs off,
+        // repeating with exponential backoff up to 300s cap.
+        let mut state = WrapperState::new();
+        let mut backoffs = Vec::new();
+        let mut stuck_fires = 0;
+        let mut reaps = 0;
+        let mut closure_calls = 0;
+        for _ in 0..25 {
+            let action = resolve_exit_43_action(&mut state, || {
+                closure_calls += 1;
+                Exit43ReapOutcome::Reaped
+            })
+            .expect("non-aborted exit 43 must yield an action");
+            if state.stuck_just_crossed {
+                stuck_fires += 1;
+            }
+            match action {
+                WrapperAction::RetryAfterOrphanReap => reaps += 1,
+                WrapperAction::BackoffAndRelaunch { secs } => backoffs.push(secs),
+                other @ (WrapperAction::Update
+                | WrapperAction::Exit
+                | WrapperAction::KillAndRetry) => panic!("unexpected exit-43 action: {other:?}"),
+            }
+        }
+        assert_eq!(reaps, 19);
+        assert_eq!(
+            closure_calls, 19,
+            "reap closure must not be called when budget is exhausted"
+        );
+        assert_eq!(backoffs, vec![10, 20, 40, 80, 160, 300]);
+        assert_eq!(
+            stuck_fires, 1,
+            "identical exit-43 streak must fire stuck notification once at threshold"
+        );
+
+        // 5. Unix ReapSummary classification maps every branch accurately (catches M1).
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                wrapper::classify_exit_43_reap_summary(&purge::ReapSummary {
+                    signaled: 1,
+                    escalated: 0,
+                    aborted: false,
+                    launchd_query_failed: false,
+                }),
+                Exit43ReapOutcome::Reaped
+            );
+            assert_eq!(
+                wrapper::classify_exit_43_reap_summary(&purge::ReapSummary {
+                    signaled: 0,
+                    escalated: 0,
+                    aborted: false,
+                    launchd_query_failed: false,
+                }),
+                Exit43ReapOutcome::NoOrphan
+            );
+            assert_eq!(
+                wrapper::classify_exit_43_reap_summary(&purge::ReapSummary {
+                    signaled: 0,
+                    escalated: 0,
+                    aborted: false,
+                    launchd_query_failed: true,
+                }),
+                Exit43ReapOutcome::GuardFailed
+            );
+            assert_eq!(
+                wrapper::classify_exit_43_reap_summary(&purge::ReapSummary {
+                    signaled: 1,
+                    escalated: 0,
+                    aborted: true,
+                    launchd_query_failed: false,
+                }),
+                Exit43ReapOutcome::Aborted
+            );
+        }
+
+        // 6. Cross-process streak persistence only fires on WrapperAction::Exit
+        // and does not double-notify when in-process stuck already crossed (catches M4).
+        assert!(should_persist_exit_43_streak(
+            WRAPPER_EXIT_ALREADY_RUNNING,
+            &WrapperAction::Exit,
+            false,
+        ));
+        assert!(!should_persist_exit_43_streak(
+            WRAPPER_EXIT_ALREADY_RUNNING,
+            &WrapperAction::RetryAfterOrphanReap,
+            false,
+        ));
+        assert!(!should_persist_exit_43_streak(
+            WRAPPER_EXIT_ALREADY_RUNNING,
+            &WrapperAction::BackoffAndRelaunch { secs: 10 },
+            false,
+        ));
+        assert!(!should_persist_exit_43_streak(
+            WRAPPER_EXIT_ALREADY_RUNNING,
+            &WrapperAction::Exit,
+            true,
+        ));
+
+        // 7. In-process stuck status classifies exit 43 as port conflict even
+        // when child stderr lacked "already in use" (catches M5).
+        let st43 = stuck_status_for_exit(WRAPPER_EXIT_ALREADY_RUNNING, false, 3);
+        assert!(st43.is_port_conflict);
+        let st1 = stuck_status_for_exit(1, false, 3);
+        assert!(!st1.is_port_conflict);
+
+        // 8. Source-wiring guard: `run_wrapper_loop` must call the tested
+        // helpers directly so they cannot drift out of the live loop.
+        let wrapper_src = include_str!("service/wrapper.rs");
+        assert!(
+            wrapper_src.contains("resolve_exit_43_action(&mut state,")
+                && wrapper_src.contains("classify_exit_43_reap_summary(&summary)")
+                && wrapper_src.contains(
+                    "should_persist_exit_43_streak(exit_code, &action, state.stuck_just_crossed)"
+                )
+                && wrapper_src.contains("let status = stuck_status_for_exit("),
+            "run_wrapper_loop must stay wired to the tested exit-43 and stuck-status helpers"
+        );
     }
 }

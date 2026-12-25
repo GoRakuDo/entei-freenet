@@ -51,6 +51,15 @@ The scan's `wasmparser` is pinned to the version wasmtime compiles with
 threads (`compile_threads`), and at most `compile_concurrency()` compiles (a
 quarter of the cores, 1 to 4) run at once.
 
+Each compile runs on a throwaway `Engine` built from the backend engine's own
+`Config`, and the result is loaded into the backend engine with
+`Module::deserialize` (`compile_on_scratch_engine`). Do not compile on the
+backend engine directly: wasmtime keeps an engine's compiler contexts, and with
+them the register allocator's scratch at the high-water mark of the largest
+function compiled, for the engine's whole life, and the backend engines live
+as long as the node (150 to 169 MiB pinned after a staging peer's 132
+contracts; `compiling_a_module_leaves_no_compiler_scratch_on_the_engine`).
+
 The limits are a network-wide acceptance rule, not a tuning knob: each sits at
 least 2x above the largest value over deployed modules
 (`engine/reference_shapes.json`, checked by
@@ -106,6 +115,15 @@ The ONE host-function exception is read-only:
     __frnt__delegate__get_contract_state(_len) — the state THIS NODE already
     holds. ERR_CONTRACT_NOT_FOUND means "not held here", NOT "does not exist".
     It never reaches the network.
+
+A PutContractRequest is stored on the loop, then published by the PUT driver in
+a task of its own (operations::put::delegate_put, #6409). The delegate is
+answered after the store: Ok means stored here and queued to be published, not
+that another node has it. The publish reads the stored state itself. If it fails
+it runs again, at once when the stored state has changed (an UPDATE overtook it)
+and otherwise a few times with backoff. Every path that answers a delegate PUT
+must go through contract::publish_delegate_put; an upsert alone leaves a new
+contract on this node only.
 
 There is no "V2" delegate API. freenet-stdlib's DelegateWasmAPIVersion has one
 variant (V1). Core used to call delegates that imported contract host
@@ -372,7 +390,8 @@ Pattern (registration in wasmtime_engine.rs):
 
 Pattern (logic in native_api.rs):
   pub(super) fn host_function(id: i64, ptr: i64, len: i32) -> i64 {
-      // Use MEM_ADDR map to access instance memory
+      // Copy the bounds with mem_bounds(id); never hold a MEM_ADDR Ref
+      // across I/O or other slow work (#6881)
       // Validate args
       // Execute in controlled manner
       // Return result (not host memory pointer)

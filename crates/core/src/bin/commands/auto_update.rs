@@ -40,9 +40,10 @@ pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 /// 47 [`EXIT_CODE_PORT_IN_USE`].
 ///
 /// It has its own code for two reasons:
-/// - It must restart the node under every supervisor. Exit 0 did not: launchd
-///   and the Windows wrapper read 0 as a deliberate stop and left the node
-///   down. None of the systemd unit, the macOS wrapper script, the in-process
+/// - It must restart the node under every supervisor, with an update path.
+///   Exit 0 did not: launchd reads 0 as a deliberate stop, as the macOS and
+///   Windows wrappers did before #5228, and those wrappers never try an update
+///   after a 0. None of the systemd unit, the macOS wrapper script, the in-process
 ///   wrapper, the Docker or the nix wrapper gives 46 a branch of its own, so it
 ///   takes their generic failure path: restart with backoff. Whether
 ///   `freenet update` runs first depends on the supervisor. The systemd unit's
@@ -97,6 +98,14 @@ pub const EXIT_CODE_UPDATE_TASK_ENDED: i32 = 46;
 ///   `pkill` / `kill_stale_freenet_processes` or `freenet update` on 47; they
 ///   back off with a message pointing at the conflicting non-Freenet program.
 /// - The Nix and Docker wrappers skip `freenet update` and exit 47.
+/// - The runit `finish` script (service/runit.rs) and install.sh's hand-run
+///   loop are the exception: before they give up on 47 (runit at its
+///   failure cap, the loop at once) they run `freenet update` once with
+///   `FREENET_POST_STOP_EXIT_CODE` set but empty, and restart only if it
+///   installed a release. A release
+///   can cause a 47 itself (#6842), and a node that gives up never checks
+///   for the fix. A 47 in that variable makes the updater skip the check
+///   (`rollback::PostStopOutcome::PortInUse`).
 pub const EXIT_CODE_PORT_IN_USE: i32 = 47;
 
 /// Environment variable set by every Freenet supervisor (systemd unit, macOS
@@ -3035,7 +3044,13 @@ mod tests {
         set_open_connection_count, signal_version_mismatch, version_mismatch_generation,
     };
 
+    // Both tests below touch the process-wide version-mismatch flag. Under
+    // plain `cargo test` they share one process, so a signal from one could
+    // land between the other's clear and its "not set" check (#6810).
+    // `serial(version_mismatch)` keeps them apart; any new test that signals
+    // or clears the flag needs the same key.
     #[test]
+    #[serial_test::serial(version_mismatch)]
     fn test_version_mismatch_flag() {
         // Clear any previous state
         clear_version_mismatch();
@@ -3051,6 +3066,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(version_mismatch)]
     fn test_mismatch_generation_increments() {
         let gen_before = version_mismatch_generation();
         signal_version_mismatch();

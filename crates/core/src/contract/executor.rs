@@ -1001,7 +1001,7 @@ impl From<RequestError> for ExecutorError {
 impl Display for ExecutorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
-            Either::Left(l) => write!(f, "{}", &**l),
+            Either::Left(l) => write!(f, "{}", **l),
             Either::Right(r) => write!(f, "{}", &**r),
         }
     }
@@ -1352,7 +1352,7 @@ pub(crate) trait ContractExecutor: Send + 'static {
     /// Remove all subscriptions for a disconnected client.
     ///
     /// Default implementation is a no-op (for mock executors that don't track subscriptions).
-    fn remove_client(&self, _client_id: ClientId) {}
+    fn remove_client(&mut self, _client_id: ClientId) {}
 
     /// Remove one client's subscription to one contract (the client's
     /// `ContractRequest::Unsubscribe`): drop its notification channel and
@@ -2991,8 +2991,20 @@ mod tests {
                 "digest-first Interests hash cache (#5157), flat 2 MiB ceiling at any host size (like VERDICT_CACHE_MAX_BYTES), so there is no host-size scaling to sum and LRU eviction fails safe to InterestsRequest",
             ),
             (
+                "PENDING_RESULTS_MAX_BYTES",
+                "session actor's recent operation results, one flat 2 MiB ceiling per node at any host size (like VERDICT_CACHE_MAX_BYTES); a 1 GiB host with 4 workers has almost none of the half-limit left (`the_aggregate_margin_on_a_small_host_is_stated_not_assumed` prints it), so summing it means shrinking another budget first",
+            ),
+            (
                 "BROADCAST_COALESCE_MAX_BYTES",
                 "leading-edge BroadcastStateChange coalescer buffer in p2p_protoc, flat 2 MiB ceiling across buffered states (like VERDICT_CACHE_MAX_BYTES); exceeding the cap flushes the incoming or growing update immediately",
+            ),
+            (
+                "VERSION_PROBE_MAX_BYTES",
+                "transient read cap on one `/v1/version` probe response in the `freenet://` link handler, which runs in the `freenet open` CLI or the macOS tray/wrapper process, never in the node",
+            ),
+            (
+                "SMALL_LEG_BYTES",
+                "per-leg size cutoff for the broadcast budget's small-leg fast path (#6841), an admission threshold on egress, not memory",
             ),
             (
                 "MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES",

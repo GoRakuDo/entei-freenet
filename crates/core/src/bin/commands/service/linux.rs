@@ -5,6 +5,9 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+use super::disable_marker::SystemNode;
+
 /// Path to the system-wide systemd service file.
 #[cfg(target_os = "linux")]
 const SYSTEM_SERVICE_PATH: &str = "/etc/systemd/system/freenet.service";
@@ -147,6 +150,13 @@ fn lookup_passwd_entry(username: &str) -> Option<(u32, u32, std::path::PathBuf)>
     if validate_service_username(username).is_err() {
         return None;
     }
+    query_passwd(username)
+}
+
+/// [`lookup_passwd_entry`] without the check on `username`, which must be
+/// `root` or have passed [`validate_service_username`].
+#[cfg(target_os = "linux")]
+fn query_passwd(username: &str) -> Option<(u32, u32, std::path::PathBuf)> {
     if let Ok(output) = std::process::Command::new("getent")
         .args(["passwd", "--", username])
         .output()
@@ -997,12 +1007,30 @@ pub(super) fn home_dir_for_user(username: &str) -> std::path::PathBuf {
 }
 
 /// Resolve whether to use system or user mode.
-/// If `--system` is passed, use system mode. Otherwise auto-detect based on
-/// which service file exists, defaulting to user mode.
+/// If `--system` is passed, use system mode. An installed runit service is
+/// always system-wide (#5125). Otherwise auto-detect based on which service
+/// file exists, defaulting to user mode.
 #[cfg(target_os = "linux")]
 pub(crate) fn use_system_mode(system_flag: bool) -> bool {
+    system_mode_from(
+        system_flag,
+        runit_host().is_some_and(|layout| layout.installed()),
+        has_system_service(),
+        has_user_service(),
+    )
+}
+
+/// [`use_system_mode`]'s decision. Only an installed runit service counts: a
+/// runit host without one (a node run by hand) keeps the per-user cleanup.
+#[cfg(target_os = "linux")]
+fn system_mode_from(
+    system_flag: bool,
+    runit_service: bool,
+    has_system_unit: bool,
+    has_user_unit: bool,
+) -> bool {
     // Auto-detect: if only system service exists, use system mode
-    system_flag || (has_system_service() && !has_user_service())
+    system_flag || runit_service || (has_system_unit && !has_user_unit)
 }
 
 /// Run a systemctl command, using --user or not based on system mode.
@@ -1057,8 +1085,20 @@ fn systemctl_with_hint(system_mode: bool, args: &[&str], action: &str) -> Result
     anyhow::bail!("Failed to {action}{hint}");
 }
 
+/// The runit layout when runit, not systemd, runs this host (#5125). Every
+/// service command checks this first; on a systemd host it is `None` and
+/// nothing below changes.
+#[cfg(target_os = "linux")]
+fn runit_host() -> Option<super::runit::RunitLayout> {
+    super::runit::host_layout(Path::new("/"))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn install_service(system: bool, no_linger: bool) -> Result<()> {
+    if let Some(layout) = runit_host() {
+        // runit has only system-wide services, so `--system` is implied.
+        return super::runit::install(&layout);
+    }
     if system {
         // A system service runs at boot independent of any login session, so
         // lingering does not apply to it; `no_linger` is ignored here.
@@ -1281,18 +1321,38 @@ fn install_user_service(no_linger: bool) -> Result<()> {
 /// begins with `-`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn system_service_command(exe_path: &Path, subcommand: &str) -> String {
-    let raw = exe_path.to_string_lossy();
-    let needs_quotes = raw.is_empty()
-        || !raw.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
-        });
-    let dash_sep = if raw.starts_with('-') { "-- " } else { "" };
-    if needs_quotes {
-        let escaped = raw.replace('\'', "'\\''");
-        format!("sudo {dash_sep}'{escaped}' service {subcommand} --system")
+    system_service_command_in(exe_path, None, subcommand)
+}
+
+/// [`system_service_command`] with `--config-dir`, if one is given.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn system_service_command_in(
+    exe_path: &Path,
+    config_dir: Option<&Path>,
+    subcommand: &str,
+) -> String {
+    let word = |path: &Path| {
+        let raw = path.to_string_lossy();
+        let plain = !raw.is_empty()
+            && raw.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
+            });
+        if plain {
+            raw.into_owned()
+        } else {
+            format!("'{}'", raw.replace('\'', "'\\''"))
+        }
+    };
+    let exe = word(exe_path);
+    let dash_sep = if exe_path.to_string_lossy().starts_with('-') {
+        "-- "
     } else {
-        format!("sudo {dash_sep}{raw} service {subcommand} --system")
-    }
+        ""
+    };
+    let config_dir = config_dir
+        .map(|dir| format!(" --config-dir {}", word(dir)))
+        .unwrap_or_default();
+    format!("sudo {dash_sep}{exe}{config_dir} service {subcommand} --system")
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1300,10 +1360,13 @@ pub(super) fn system_service_start_command(exe_path: &Path) -> String {
     system_service_command(exe_path, "start")
 }
 
+/// The non-root account a system-wide service runs as, resolved for
+/// `freenet service install --system`: `SUDO_USER` (the user who ran sudo),
+/// else `USER` / `LOGNAME`. Returns `(username, uid, gid, home_dir)` and fails
+/// closed if the account does not exist or is UID 0. Shared by the systemd unit
+/// and the runit service (#5125) so both run the node as the same account.
 #[cfg(target_os = "linux")]
-fn install_system_service() -> Result<()> {
-    let exe_path = std::env::current_exe().context("Failed to get current executable path")?;
-
+pub(super) fn resolve_system_service_account() -> Result<(String, u32, u32, std::path::PathBuf)> {
     // Get the user to run the service as.
     // When running with sudo, SUDO_USER has the original (non-root) user.
     let username = std::env::var("SUDO_USER")
@@ -1331,16 +1394,31 @@ fn install_system_service() -> Result<()> {
              Use a non-root service account."
         );
     }
+    Ok((username, uid, gid, home_dir))
+}
 
+/// Create the service user's log directory and hand it to that user, via
+/// fd-relative syscalls: the installer runs as root (via sudo), but the service
+/// runs as `uid`/`gid`.
+#[cfg(target_os = "linux")]
+pub(super) fn prepare_system_log_dir(
+    home_dir: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<std::path::PathBuf> {
     // SAFETY: `geteuid(2)` is always safe and touches no memory.
     let current_euid = unsafe { libc::geteuid() };
+    ensure_system_log_dir_with(home_dir, 0, current_euid, |dir_fd, _path, recursive| {
+        fchown_dir_tree(dir_fd, uid, gid, 0, recursive)
+    })
+}
 
-    // Create log directory and fix ownership via fd-relative syscalls (we're
-    // running as root via sudo, but the service will run as the target user).
-    let log_dir =
-        ensure_system_log_dir_with(&home_dir, 0, current_euid, |dir_fd, _path, recursive| {
-            fchown_dir_tree(dir_fd, uid, gid, 0, recursive)
-        })?;
+#[cfg(target_os = "linux")]
+fn install_system_service() -> Result<()> {
+    let exe_path = std::env::current_exe().context("Failed to get current executable path")?;
+
+    let (username, uid, gid, home_dir) = resolve_system_service_account()?;
+    let log_dir = prepare_system_log_dir(&home_dir, uid, gid)?;
 
     let service_content = generate_system_service_file(&exe_path, &log_dir, &username, &home_dir);
 
@@ -2010,8 +2088,12 @@ WantedBy=multi-user.target
 /// Stop, disable, and remove the Freenet service file. Does not purge data.
 /// Returns true if a service was found and removed.
 #[cfg(target_os = "linux")]
-pub fn stop_and_remove_service(system: bool) -> Result<bool> {
+fn stop_and_remove_service(system: bool) -> Result<bool> {
     use std::fs;
+
+    if let Some(layout) = runit_host() {
+        return super::runit::remove(&layout);
+    }
 
     let system_mode = use_system_mode(system);
 
@@ -2079,35 +2161,307 @@ fn resolve_system_service_username(unit_path: &Path, sudo_user: Option<&str>) ->
 /// that user's `freenet://` handler without touching `/root`.
 #[cfg(target_os = "linux")]
 pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::PathBuf)> {
+    // A runit service names its account in its `run` script (#5125).
+    if let Some(user) = runit_host().and_then(|layout| super::runit::service_user(&layout)) {
+        if validate_service_username(&user).is_ok() {
+            if let Some(account) = lookup_passwd_entry(&user) {
+                return Some(account);
+            }
+        }
+    }
     let sudo_user = std::env::var("SUDO_USER").ok();
     let username =
         resolve_system_service_username(Path::new(SYSTEM_SERVICE_PATH), sudo_user.as_deref())?;
     lookup_passwd_entry(&username)
 }
 
+/// The account the installed system-wide service runs its node as, and where
+/// that node keeps its config, so `service disable --system` can reach it.
+/// Unlike [`system_service_user_account`] this never guesses from `SUDO_USER`,
+/// and it accepts a service that runs as root: acting on the wrong account here
+/// means reporting a node as off while it runs.
+///
+/// It cannot see variables the service manager itself passes on (systemd's
+/// `DefaultEnvironment=`, runsvdir's environment), another view of the file
+/// system (`RootDirectory=`), nor into a wrapper that is itself named `freenet`.
+#[cfg(target_os = "linux")]
+pub(super) fn system_service_node() -> Result<SystemNode> {
+    if let Some(layout) = runit_host() {
+        super::runit::require_installed(&layout)?;
+        let run = layout.service_dir.join("run");
+        let script = std::fs::read_to_string(&run)
+            .with_context(|| format!("could not read {}", run.display()))?;
+        let user = super::runit::service_user(&layout)
+            .with_context(|| format!("could not find the service account in {}", run.display()))?;
+        return system_node_from_run_script(&user, &script, lookup_node_account);
+    }
+    // systemd's own view of the service: it includes drop-ins (`systemctl edit
+    // freenet`, which docs/client-api-exposure.md recommends) and is what the
+    // restart will use, even if the files changed without a daemon-reload.
+    let output = std::process::Command::new("systemctl")
+        .args(["show", "freenet.service"])
+        .args(["-p", "LoadState", "-p", "User", "-p", "Environment"])
+        .args(["-p", "EnvironmentFiles", "-p", "PassEnvironment"])
+        .args(["-p", "ExecStart"])
+        .output()
+        .context("could not run systemctl to look up the system service")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "systemctl could not show the system service: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    system_node_from_show(
+        &String::from_utf8_lossy(&output.stdout),
+        lookup_node_account,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_node_account(username: &str) -> Option<(u32, u32, std::path::PathBuf)> {
+    if username == "root" {
+        query_passwd(username)
+    } else {
+        lookup_passwd_entry(username)
+    }
+}
+
+/// The environment variables a node finds its config directory with.
+#[cfg(target_os = "linux")]
+const CONFIG_DIR_VARS: &[&str] = &["HOME", "CONFIG_DIR", "XDG_CONFIG_HOME"];
+
+/// The setting in a node's command line that moves its config directory, if any.
+#[cfg(target_os = "linux")]
+fn moves_config_dir(command: &str) -> Option<&'static str> {
+    // `--id` also begins other flags, such as `--identity-handoff-source`.
+    let has_id = command.match_indices("--id").any(|(at, flag)| {
+        !command[at + flag.len()..].starts_with(|c: char| c == '-' || c.is_ascii_alphanumeric())
+    });
+    ["--config-dir", "CONFIG_DIR=", "XDG_CONFIG_HOME="]
+        .into_iter()
+        .find(|setting| command.contains(setting))
+        .or(has_id.then_some("--id"))
+}
+
+/// `program` for a message, unless it is `freenet` itself.
+#[cfg(target_os = "linux")]
+fn wrapper(program: &Path) -> Option<std::path::Display<'_>> {
+    (program.file_name() != Some("freenet".as_ref())).then(|| program.display())
+}
+
+/// Why the node started by this `ExecStart=`, as `systemctl show` prints it,
+/// may keep its config somewhere else. Only a direct call of `freenet` with
+/// literal arguments is understood: a wrapper can set anything, and systemd
+/// prints `$VAR` unexpanded.
+#[cfg(target_os = "linux")]
+fn exec_start_moves_config_dir(exec_start: &str) -> Option<String> {
+    let field = |name: &str| {
+        let (_, rest) = exec_start.split_once(name)?;
+        Some(rest.split_once(" ; ")?.0)
+    };
+    let (Some(path), Some(argv)) = (field("{ path="), field(" argv[]=")) else {
+        return Some("an ExecStart= this command cannot read".into());
+    };
+    if let Some(setting) = moves_config_dir(argv) {
+        Some(format!("{setting} in ExecStart="))
+    } else if let Some(path) = wrapper(Path::new(path)) {
+        Some(format!("possibly in {path}, which ExecStart= runs"))
+    } else if argv.contains('$') {
+        Some("possibly a variable in ExecStart=".into())
+    } else {
+        None
+    }
+}
+
+/// [`system_service_node`] from the output of `systemctl show`.
+#[cfg(target_os = "linux")]
+fn system_node_from_show(
+    show: &str,
+    lookup: impl FnOnce(&str) -> Option<(u32, u32, std::path::PathBuf)>,
+) -> Result<SystemNode> {
+    let property = |name: &str| {
+        show.lines()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+    };
+    let load_state = property("LoadState").unwrap_or("unknown");
+    if load_state != "loaded" {
+        anyhow::bail!("systemd has no usable freenet service (it is {load_state})");
+    }
+    // A system unit without `User=` runs as root.
+    let mut node = system_node_for(property("User").unwrap_or("root"), lookup)?;
+
+    node.moved_by = exec_start_moves_config_dir(property("ExecStart").unwrap_or_default())
+        .or_else(|| {
+            property("EnvironmentFiles").map(|file| format!("possibly EnvironmentFile={file}"))
+        })
+        .or_else(|| {
+            property("PassEnvironment")?
+                .split_whitespace()
+                .find(|name| CONFIG_DIR_VARS.contains(name))
+                .map(|name| format!("possibly PassEnvironment={name}"))
+        });
+    let Some(environment) = split_show_environment(property("Environment").unwrap_or_default())
+    else {
+        node.moved_by = Some("possibly an Environment= setting this command cannot read".into());
+        return Ok(node);
+    };
+    for assignment in &environment {
+        match assignment.split_once('=') {
+            Some(("HOME", home)) if home.starts_with('/') => node.home = home.into(),
+            Some((name, _)) if CONFIG_DIR_VARS.contains(&name) => {
+                node.moved_by = Some(format!("Environment={name}="));
+            }
+            _ => {}
+        }
+    }
+    Ok(node)
+}
+
+/// Split the assignments `systemctl show -p Environment` prints: separated by
+/// spaces, and in double quotes with backslash escapes where needed. `None` for
+/// quoting it does not use here (`$'...'`, for control characters).
+#[cfg(target_os = "linux")]
+fn split_show_environment(value: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quoted = false;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                word.get_or_insert_default();
+            }
+            '\\' => word.get_or_insert_default().push(chars.next()?),
+            '\'' if !quoted => return None,
+            c if c.is_whitespace() && !quoted => words.extend(word.take()),
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    (!quoted).then_some(words)
+}
+
+/// [`system_service_node`] from a runit `run` script.
+#[cfg(target_os = "linux")]
+fn system_node_from_run_script(
+    user: &str,
+    script: &str,
+    lookup: impl FnOnce(&str) -> Option<(u32, u32, std::path::PathBuf)>,
+) -> Result<SystemNode> {
+    let mut node = system_node_for(user, lookup)?;
+    let Some(command) = super::runit::node_command(script) else {
+        node.moved_by = Some("possibly an edit to the run script".into());
+        return Ok(node);
+    };
+    node.home = command.home;
+    node.moved_by = if let Some(setting) = moves_config_dir(&command.flags) {
+        Some(format!("{setting} in the run script"))
+    } else {
+        wrapper(&command.binary)
+            .map(|path| format!("possibly in {path}, which the run script runs"))
+    };
+    Ok(node)
+}
+
+#[cfg(target_os = "linux")]
+fn system_node_for(
+    user: &str,
+    lookup: impl FnOnce(&str) -> Option<(u32, u32, std::path::PathBuf)>,
+) -> Result<SystemNode> {
+    let (uid, gid, home) =
+        lookup(user).with_context(|| format!("could not look up the service account {user:?}"))?;
+    Ok(SystemNode {
+        uid,
+        gid,
+        home,
+        moved_by: None,
+    })
+}
+
+/// What a Linux uninstall acts on, decided while the unit file still existed.
+///
+/// Both auto-detection (`use_system_mode`) and the service user (`User=` in
+/// the system unit) are read from the unit file, which removal deletes. A
+/// caller that re-derives either after removal sees user mode and purges the
+/// invoking user's directories, root's under `sudo`, instead of the service
+/// user's. Get one only from [`resolve_and_remove_service`], which fixes that
+/// order.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UninstallTarget {
+    pub(crate) system_mode: bool,
+    pub(crate) system_account: Option<(u32, u32, std::path::PathBuf)>,
+}
+
+#[cfg(target_os = "linux")]
+impl UninstallTarget {
+    /// Home whose XDG dirs a purge must remove, or `None` for the invoking
+    /// user's own `ProjectDirs`. See `purge::linux_purge_home`.
+    pub(crate) fn purge_home(&self) -> Option<std::path::PathBuf> {
+        super::purge::linux_purge_home(
+            self.system_mode,
+            self.system_account
+                .as_ref()
+                .map(|(_, _, home)| home.as_path()),
+            || {
+                std::env::var("SUDO_USER")
+                    .ok()
+                    .map(|u| home_dir_for_user(&u))
+            },
+        )
+    }
+}
+
+/// Resolve the [`UninstallTarget`], then stop and remove the service. Returns
+/// the target and whether a service was removed.
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_and_remove_service(system: bool) -> Result<(UninstallTarget, bool)> {
+    resolve_and_remove_service_with(
+        system,
+        use_system_mode,
+        system_service_user_account,
+        stop_and_remove_service,
+    )
+}
+
+/// [`resolve_and_remove_service`] with its unit-file reads and the removal
+/// injected, so the resolve-before-remove order is testable.
+#[cfg(target_os = "linux")]
+fn resolve_and_remove_service_with(
+    system: bool,
+    detect_system_mode: impl FnOnce(bool) -> bool,
+    service_account: impl FnOnce() -> Option<(u32, u32, std::path::PathBuf)>,
+    remove_service: impl FnOnce(bool) -> Result<bool>,
+) -> Result<(UninstallTarget, bool)> {
+    let system_mode = detect_system_mode(system);
+    let system_account = if system_mode { service_account() } else { None };
+    let removed = remove_service(system)?;
+    Ok((
+        UninstallTarget {
+            system_mode,
+            system_account,
+        },
+        removed,
+    ))
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> Result<()> {
-    // Decided before removal: afterwards the unit file is gone, so neither
-    // auto-detection nor reading `User=` from the system unit would work.
-    let user_mode = !use_system_mode(system);
-    let system_account = if user_mode {
-        None
-    } else {
-        system_service_user_account()
-    };
-    stop_and_remove_service(system)?;
+    let (target, _removed) = resolve_and_remove_service(system)?;
 
     println!("Freenet service uninstalled.");
 
-    if user_mode {
+    if !target.system_mode {
         super::super::url_handler::unregister_for_uninstall();
-    } else if let Some((uid, gid, home)) = system_account {
-        super::super::url_handler::unregister_for_system_uninstall(uid, gid, &home);
+    } else if let Some((uid, gid, home)) = &target.system_account {
+        super::super::url_handler::unregister_for_system_uninstall(*uid, *gid, home);
     }
 
     if super::purge::should_purge(purge, keep_data)? {
-        let system_mode = use_system_mode(system);
-        super::purge::purge_data_dirs(system_mode)?;
+        super::purge::purge_data_dirs(target.purge_home().as_deref())?;
         println!("All Freenet data, config, and logs removed.");
     }
 
@@ -2116,6 +2470,9 @@ pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> R
 
 #[cfg(target_os = "linux")]
 pub(super) fn service_status(system: bool) -> Result<()> {
+    if let Some(layout) = runit_host() {
+        return super::runit::status(&layout);
+    }
     let system_mode = use_system_mode(system);
     let status = systemctl(system_mode, &["status", "freenet"])?;
     std::process::exit(status.code().unwrap_or(1));
@@ -2123,6 +2480,12 @@ pub(super) fn service_status(system: bool) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn start_service(system: bool) -> Result<()> {
+    if let Some(layout) = runit_host() {
+        super::runit::start(&layout)?;
+        println!("Freenet service started.");
+        println!("Open http://127.0.0.1:7509/ in your browser to view your Freenet dashboard.");
+        return Ok(());
+    }
     let system_mode = use_system_mode(system);
     systemctl_with_hint(system_mode, &["start", "freenet"], "start service")?;
     println!("Freenet service started.");
@@ -2132,6 +2495,11 @@ pub(super) fn start_service(system: bool) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn stop_service(system: bool) -> Result<()> {
+    if let Some(layout) = runit_host() {
+        super::runit::stop(&layout)?;
+        println!("Freenet service stopped.");
+        return Ok(());
+    }
     let system_mode = use_system_mode(system);
     systemctl_with_hint(system_mode, &["stop", "freenet"], "stop service")?;
     println!("Freenet service stopped.");
@@ -2152,6 +2520,9 @@ pub(super) fn restart_service(system: bool) -> Result<()> {
 /// a dashboard URL that nothing is listening on would be a lie.
 #[cfg(target_os = "linux")]
 pub(super) fn restart_service_quiet(system: bool) -> Result<()> {
+    if let Some(layout) = runit_host() {
+        return super::runit::restart(&layout);
+    }
     let system_mode = use_system_mode(system);
     systemctl_with_hint(system_mode, &["restart", "freenet"], "restart service")?;
     Ok(())
@@ -2174,12 +2545,118 @@ pub(super) fn service_logs(error_only: bool) -> Result<()> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    #[test]
+    fn system_mode_from_counts_only_an_installed_runit_service() {
+        // The runit service is always system-wide (#5125)...
+        assert!(super::system_mode_from(false, true, false, false));
+        // ...but a runit host without it keeps the per-user default, so a
+        // hand-run node's uninstall still unregisters the user's handler.
+        assert!(!super::system_mode_from(false, false, false, false));
+        // The systemd rules are unchanged.
+        assert!(super::system_mode_from(true, false, false, false));
+        assert!(super::system_mode_from(false, false, true, false));
+        assert!(!super::system_mode_from(false, false, true, true));
+        assert!(!super::system_mode_from(false, false, false, true));
+    }
+
     use super::{
-        LingerAction, generate_system_service_file, generate_system_service_file_with_memory_max,
-        generate_user_service_file, generate_user_service_file_with_memory_max, linger_action,
-        parse_mem_total_bytes, parse_unit_user, resolve_system_service_username, unit_memory_max,
+        LingerAction, UninstallTarget, generate_system_service_file,
+        generate_system_service_file_with_memory_max, generate_user_service_file,
+        generate_user_service_file_with_memory_max, linger_action, lookup_node_account,
+        parse_mem_total_bytes, parse_unit_user, resolve_and_remove_service_with,
+        resolve_system_service_username, split_show_environment, system_node_from_run_script,
+        system_node_from_show, unit_memory_max,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    /// Regression: `sudo freenet uninstall --purge` (and `sudo freenet service
+    /// uninstall --purge`) without `--system`, on a system-service install,
+    /// purged root's data dirs instead of the service user's. Both paths let
+    /// the purge decide its mode after the unit file was removed, when
+    /// auto-detection reports user mode. The target must be resolved while the
+    /// unit still exists and must survive its removal.
+    #[test]
+    fn resolve_and_remove_service_decides_before_removing_unit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unit = tmp.path().join("freenet.service");
+        std::fs::write(&unit, "[Service]\nUser=alice\n").unwrap();
+        let alice = PathBuf::from("/home/alice");
+
+        // Auto-detection as `use_system_mode` does it: system mode iff the
+        // system unit exists (no user unit here) or `--system` was passed.
+        let (target, removed) = resolve_and_remove_service_with(
+            false,
+            |flag| flag || unit.exists(),
+            // Like `system_service_user_account`, readable only while the
+            // unit exists, so a lookup moved after removal yields `None`.
+            || unit.exists().then(|| (1000, 1000, alice.clone())),
+            |_| {
+                std::fs::remove_file(&unit)?;
+                Ok(true)
+            },
+        )
+        .unwrap();
+
+        assert!(removed);
+        assert!(!unit.exists(), "removal must still happen");
+        assert_eq!(
+            target,
+            UninstallTarget {
+                system_mode: true,
+                system_account: Some((1000, 1000, alice.clone())),
+            },
+            "mode and service user must be decided while the unit exists",
+        );
+        assert_eq!(target.purge_home(), Some(alice));
+    }
+
+    /// `--system` with no unit on disk: system mode is kept even though the
+    /// service user cannot be read (so `purge_home` will fall back to
+    /// `SUDO_USER`, not asserted here because it reads the environment); and
+    /// a failed removal is propagated, so the caller never reaches the purge.
+    #[test]
+    fn resolve_and_remove_service_explicit_system_and_removal_error() {
+        let (target, _) =
+            resolve_and_remove_service_with(true, |flag| flag, || None, |_| Ok(false)).unwrap();
+        assert_eq!(
+            target,
+            UninstallTarget {
+                system_mode: true,
+                system_account: None,
+            }
+        );
+
+        let err = resolve_and_remove_service_with(
+            true,
+            |flag| flag,
+            || None,
+            |_| Err(anyhow::anyhow!("Failed to remove service file")),
+        );
+        assert!(err.is_err(), "a removal failure must be returned");
+    }
+
+    /// With no system unit, the target is user mode, the service user is
+    /// never looked up, and the purge falls through to the invoking user's
+    /// own `ProjectDirs`.
+    #[test]
+    fn resolve_and_remove_service_user_mode_purges_own_dirs() {
+        let (target, removed) = resolve_and_remove_service_with(
+            false,
+            |flag| flag,
+            || panic!("user mode must not resolve the system service user"),
+            |_| Ok(false),
+        )
+        .unwrap();
+        assert!(!removed);
+        assert_eq!(
+            target,
+            UninstallTarget {
+                system_mode: false,
+                system_account: None,
+            }
+        );
+        assert_eq!(target.purge_home(), None);
+    }
 
     #[test]
     fn parse_unit_user_extracts_generated_system_user() {
@@ -2196,6 +2673,203 @@ mod tests {
             parse_unit_user("[Service]\n  User=carol  \n"),
             Some("carol")
         );
+    }
+
+    /// The lookup the node tests use: `alice` and `root` exist.
+    fn passwd(user: &str) -> Option<(u32, u32, std::path::PathBuf)> {
+        match user {
+            "alice" => Some((1000, 1001, "/home/alice".into())),
+            "root" => Some((0, 0, "/root".into())),
+            _ => None,
+        }
+    }
+
+    /// What `systemctl show` prints for the unit `service install --system`
+    /// writes, captured from systemd 255 with the account renamed to alice.
+    const SHOWN: &str = "ExecStart={ path=/home/alice/.local/bin/freenet ; argv[]=/home/alice/.local/bin/freenet network ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\nEnvironment=HOME=/home/alice FREENET_SUPERVISED=1 FREENET_SYSTEMD_FAST_CRASH=1\nUser=alice\nLoadState=loaded\n";
+
+    #[test]
+    fn system_node_is_the_account_systemd_reports() {
+        let node = system_node_from_show(SHOWN, passwd).unwrap();
+        assert_eq!((node.uid, node.gid), (1000, 1001));
+        assert_eq!(node.home, Path::new("/home/alice"));
+        assert_eq!(node.moved_by, None);
+    }
+
+    /// `HOME` in the service's environment wins over passwd, wherever it is on
+    /// the line and however it is quoted.
+    #[test]
+    fn system_node_home_is_the_services_own() {
+        for (environment, home) in [
+            ("HOME=/srv/a", "/srv/a"),
+            ("FOO=1 HOME=/srv/a", "/srv/a"),
+            (r#""FOO=x HOME=/no" "HOME=/srv/a b" BAR=2"#, "/srv/a b"),
+            ("XHOME=/no", "/home/alice"),
+            ("", "/home/alice"),
+        ] {
+            let shown = SHOWN.replace(
+                "HOME=/home/alice FREENET_SUPERVISED=1 FREENET_SYSTEMD_FAST_CRASH=1",
+                environment,
+            );
+            let node = system_node_from_show(&shown, passwd).unwrap();
+            assert_eq!(node.home, Path::new(home), "{environment}");
+            assert_eq!(node.moved_by, None, "{environment}");
+        }
+    }
+
+    /// The value is as systemd 255 printed it for a drop-in with these three.
+    #[test]
+    fn split_show_environment_reads_systemds_quoting() {
+        assert_eq!(
+            split_show_environment(r#"HOME=/home/a "A=x y" "B=q\"d" "C=\$d""#).unwrap(),
+            ["HOME=/home/a", "A=x y", "B=q\"d", "C=$d"]
+        );
+        assert_eq!(split_show_environment("").unwrap(), [""; 0]);
+        assert_eq!(split_show_environment("\"A=unclosed"), None);
+        assert_eq!(split_show_environment("$'A=x\\ty'"), None);
+    }
+
+    #[test]
+    fn system_node_without_user_is_root_and_an_unknown_user_is_an_error() {
+        for user in ["", "User=\n", "User=root\n"] {
+            let shown = format!("LoadState=loaded\n{user}");
+            let node = system_node_from_show(&shown, passwd).unwrap();
+            assert_eq!((node.uid, node.home), (0, "/root".into()));
+        }
+        assert!(system_node_from_show("LoadState=loaded\nUser=ghost\n", passwd).is_err());
+    }
+
+    #[test]
+    fn system_node_needs_a_loaded_unit() {
+        for state in ["LoadState=not-found\n", "LoadState=masked\n", ""] {
+            let shown = format!("{state}User=alice\n");
+            assert!(system_node_from_show(&shown, passwd).is_err(), "{state}");
+        }
+    }
+
+    /// Whatever might move the node's config directory must be noticed: missing
+    /// it means the marker goes where the node does not look.
+    #[test]
+    fn system_node_notices_a_moved_config_dir() {
+        let exec = |argv: &str| {
+            let path = argv.split(' ').next().unwrap();
+            format!("ExecStart={{ path={path} ; argv[]={argv} ; ignore_errors=no ; pid=0 }}\n")
+        };
+        let plain = exec("/b/freenet network");
+        for lines in [
+            exec("/b/freenet network --config-dir /etc/f"),
+            exec("/b/freenet network --config-dir=/etc/f"),
+            exec("/b/freenet network --id x"),
+            exec("/b/freenet network --id=x"),
+            exec("/bin/env HOME=/x /b/freenet network"),
+            // systemd prints variables unexpanded.
+            exec("/b/freenet network $FREENET_OPTS"),
+            exec("/b/freenet network ${FREENET_OPTS}"),
+            // A wrapper script can do anything.
+            exec("/usr/local/bin/run-freenet"),
+            format!("{plain}Environment=FOO=1 CONFIG_DIR=/etc/f\n"),
+            format!("{plain}Environment=XDG_CONFIG_HOME=/etc\n"),
+            format!("{plain}Environment=HOME=relative\n"),
+            format!("{plain}Environment=$'FOO=a\\nb' CONFIG_DIR=/x\n"),
+            format!("{plain}EnvironmentFiles=/etc/default/freenet (ignore_errors=yes)\n"),
+            format!("{plain}PassEnvironment=LANG CONFIG_DIR\n"),
+            String::new(),
+        ] {
+            let shown = format!("LoadState=loaded\nUser=alice\n{lines}");
+            let node = system_node_from_show(&shown, passwd).unwrap();
+            assert!(node.moved_by.is_some(), "{lines}");
+        }
+        // The drop-in docs/client-api-exposure.md describes moves nothing, nor
+        // do flags that merely start like `--id`.
+        for lines in [
+            exec("/b/freenet network --ws-api-address 0.0.0.0"),
+            exec("/b/freenet network --identity-handoff-source /x"),
+            format!("{plain}PassEnvironment=LANG\n"),
+        ] {
+            let shown = format!("LoadState=loaded\nUser=alice\n{lines}");
+            let node = system_node_from_show(&shown, passwd).unwrap();
+            assert_eq!(node.moved_by, None, "{lines}");
+        }
+    }
+
+    #[test]
+    fn system_node_from_a_run_script_uses_its_home() {
+        let script = |home: &str| {
+            super::super::runit::generate_run_script(
+                Path::new("/home/alice/.local/bin/freenet"),
+                "alice",
+                Path::new(home),
+                super::super::runit::STATE_DIR,
+            )
+        };
+        // Homes that differ from passwd's prove the script's is used.
+        for home in ["/srv/old", "/srv/o'l d"] {
+            let node = system_node_from_run_script("alice", &script(home), passwd).unwrap();
+            assert_eq!(node.home, Path::new(home));
+            assert_eq!(node.moved_by, None);
+        }
+        let old = script("/srv/old");
+        let before_cd = |line: &str| old.replace("cd /\n", &format!("{line}\ncd /\n"));
+        let command_end = |end: &str| old.replace("/bin/freenet' network\n", &format!("{end}\n"));
+        for edited in [
+            before_cd(". ./conf"),
+            before_cd("[ -r ./conf ] && . ./conf"),
+            before_cd("if [ -r ./conf ]; then . ./conf; fi"),
+            before_cd("set -a; . ./conf; set +a"),
+            before_cd("test -r /e && source /e"),
+            before_cd("eval \"$(cat /e)\""),
+            before_cd("export CONFIG_DIR=/x"),
+            before_cd("/usr/local/bin/run-node; exit"),
+            command_end("/bin/freenet' network $OPTS"),
+            command_end("/bin/freenet' network \"$@\""),
+            command_end("/bin/freenet' network $(cat /e)"),
+            command_end("/bin/freenet' network `cat /e`"),
+            command_end("/bin/freenet' network --config-dir /x"),
+            command_end("/bin/freenet' network --id x"),
+            command_end("/bin/freenet' --config-dir /x network"),
+            command_end("/bin/run-node' network"),
+            old.replace("exec chpst ", "exec chpst -e ./env "),
+            old.replace("exec chpst ", "exec chpst -e./env "),
+            old.replace("exec chpst ", "exec envdir ./env chpst "),
+            old.replace("LOGNAME=", "XDG_CONFIG_HOME=/x LOGNAME="),
+            format!("{old}{old}"),
+            String::new(),
+        ] {
+            assert_ne!(edited, old);
+            let node = system_node_from_run_script("alice", &edited, passwd).unwrap();
+            assert!(node.moved_by.is_some(), "{edited}");
+        }
+        // Literal flags that move nothing are fine, as they are for systemd.
+        let flags = command_end("/bin/freenet' network --ws-api-address 0.0.0.0");
+        assert_ne!(flags, old);
+        let node = system_node_from_run_script("alice", &flags, passwd).unwrap();
+        assert_eq!(
+            (node.home.as_path(), node.moved_by),
+            (Path::new("/srv/old"), None)
+        );
+        // The old command kept as a comment above an edited one.
+        let exec = &old[old.find("exec chpst").unwrap()..];
+        let commented = exec
+            .lines()
+            .fold(String::new(), |all, l| all + "# " + l + "\n");
+        let edited = old.replace(
+            exec,
+            &format!("{commented}{}", exec.replace("/srv/old", "/srv/new")),
+        );
+        let node = system_node_from_run_script("alice", &edited, passwd).unwrap();
+        assert_eq!(
+            (node.home.as_path(), node.moved_by),
+            (Path::new("/srv/new"), None)
+        );
+        let node = system_node_from_run_script("alice", "exec freenet network\n", passwd).unwrap();
+        assert!(node.moved_by.is_some(), "an unreadable HOME is not a guess");
+    }
+
+    #[test]
+    fn lookup_node_account_finds_root_and_rejects_bad_names() {
+        assert_eq!(lookup_node_account("root").map(|(uid, _, _)| uid), Some(0));
+        assert_eq!(lookup_node_account("-s"), None);
+        assert_eq!(lookup_node_account("../root"), None);
     }
 
     #[test]

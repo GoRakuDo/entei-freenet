@@ -1445,7 +1445,8 @@ impl ContractExecutor for RuntimePool {
         // 1. `is_hosting_contract` — the hosting cache itself re-added the
         //    contract (a GET refreshed it).
         // 2. `contract_in_use` — client / downstream / network subscription
-        //    re-registered interest in this contract.
+        //    re-registered interest in this contract. Likewise a delegate's PUT
+        //    of it that is still being published.
         // 3. `state_generation != expected_generation` — a state write
         //    occurred between eviction and now. This is the load-bearing
         //    check: `EvictContract{X}` and `PutQuery{X}` are serialized in
@@ -1481,8 +1482,13 @@ impl ContractExecutor for RuntimePool {
             );
             return Ok(());
         }
-        if self.op_manager.ring.contract_in_use(key) {
-            // A subscriber (client or downstream peer) appeared in the
+        if self.op_manager.ring.contract_in_use(key)
+            || self.op_manager.delegate_puts.is_pending(key.id())
+        {
+            // Either a delegate's PUT of the contract is still being published,
+            // which reads the state from the store (#6409).
+            //
+            // Or a subscriber (client or downstream peer) appeared in the
             // window between eviction and this handler running. The
             // hosting-cache entry is already gone, so when that
             // subscriber later expires/disconnects no cache entry will
@@ -1498,8 +1504,8 @@ impl ContractExecutor for RuntimePool {
             tracing::debug!(
                 contract = %key,
                 "Skipping eviction reclamation — contract is in use \
-                 (client subscription or downstream subscriber); queued \
-                 for retry by the periodic sweep"
+                 (client subscription, downstream subscriber or a delegate's \
+                 PUT being published); queued for retry by the periodic sweep"
             );
             return Ok(());
         }
@@ -2001,40 +2007,13 @@ impl ContractExecutor for RuntimePool {
     /// Cleans up both notification channels and stored summaries across all contracts.
     /// Without this, disconnected clients leak entries in shared_summaries and
     /// shared_notifications indefinitely.
-    fn remove_client(&self, client_id: ClientId) {
-        let mut removed_notifications = 0usize;
-        let mut removed_summaries = 0usize;
-
-        // Clean shared_notifications (DashMap::retain gives &mut V per entry)
-        self.shared_notifications.retain(|_contract, channels| {
-            if let Ok(i) = channels.binary_search_by_key(&&client_id, |(id, _)| id) {
-                channels.remove(i);
-                removed_notifications += 1;
-            }
-            !channels.is_empty()
-        });
-
-        // Update per-client subscription counter
-        if removed_notifications > 0 {
-            self.shared_client_counts.remove(&client_id);
-        }
-
-        // Clean shared_summaries
-        self.shared_summaries.retain(|_contract, client_summaries| {
-            if client_summaries.remove(&client_id).is_some() {
-                removed_summaries += 1;
-            }
-            !client_summaries.is_empty()
-        });
-
-        if removed_notifications > 0 || removed_summaries > 0 {
-            tracing::info!(
-                client = %client_id,
-                removed_notifications,
-                removed_summaries,
-                "Cleaned up subscriptions for disconnected client"
-            );
-        }
+    fn remove_client(&mut self, client_id: ClientId) {
+        remove_shared_client(
+            &self.shared_notifications,
+            &self.shared_summaries,
+            &self.shared_client_counts,
+            client_id,
+        );
     }
 
     /// Remove one client's subscription to one contract.
@@ -2085,6 +2064,83 @@ impl ContractExecutor for RuntimePool {
 
     fn take_delegate_notification_rx(&mut self) -> Option<super::DelegateNotificationReceiver> {
         self.delegate_notification_rx.take()
+    }
+}
+
+/// Takes one disconnected client out of every contract's subscriber entries.
+///
+/// The pool's shared maps and a standalone executor's own maps differ only in
+/// type (`DashMap`, `HashMap`), so both pass the two `retain_*` methods to
+/// their map's `retain` and then call [`Self::finish`].
+pub(super) struct ClientRemoval {
+    client_id: ClientId,
+    notifications: usize,
+    summaries: usize,
+}
+
+impl ClientRemoval {
+    pub(super) fn new(client_id: ClientId) -> Self {
+        Self {
+            client_id,
+            notifications: 0,
+            summaries: 0,
+        }
+    }
+
+    /// Remove the client's channel from one contract's sorted list, which
+    /// closes its notification stream. False if that leaves the list empty.
+    pub(super) fn retain_channels(
+        &mut self,
+        channels: &mut Vec<(ClientId, tokio::sync::mpsc::Sender<HostResult>)>,
+    ) -> bool {
+        if let Ok(i) = channels.binary_search_by_key(&self.client_id, |(id, _)| *id) {
+            channels.remove(i);
+            self.notifications += 1;
+        }
+        !channels.is_empty()
+    }
+
+    /// Remove the client's summary for one contract. False if that leaves the
+    /// contract with none.
+    pub(super) fn retain_summaries(
+        &mut self,
+        summaries: &mut HashMap<ClientId, Option<StateSummary<'static>>>,
+    ) -> bool {
+        if summaries.remove(&self.client_id).is_some() {
+            self.summaries += 1;
+        }
+        !summaries.is_empty()
+    }
+
+    /// Log the removal. Returns whether the client was subscribed to anything,
+    /// in which case the caller must drop its subscription count.
+    pub(super) fn finish(self) -> bool {
+        if self.notifications > 0 || self.summaries > 0 {
+            tracing::info!(
+                client = %self.client_id,
+                removed_notifications = self.notifications,
+                removed_summaries = self.summaries,
+                "Cleaned up subscriptions for disconnected client"
+            );
+        }
+        self.notifications > 0
+    }
+}
+
+/// The pool's removal of everything a disconnected client holds, over the
+/// three maps the pool shares between its executors. A free function so it can
+/// be tested without constructing a `RuntimePool`.
+pub(in crate::contract::executor) fn remove_shared_client(
+    notifications: &SharedNotifications,
+    summaries: &SharedSummaries,
+    client_counts: &SharedClientCounts,
+    client_id: ClientId,
+) {
+    let mut removal = ClientRemoval::new(client_id);
+    notifications.retain(|_contract, channels| removal.retain_channels(channels));
+    summaries.retain(|_contract, summaries| removal.retain_summaries(summaries));
+    if removal.finish() {
+        client_counts.remove(&client_id);
     }
 }
 
@@ -3071,6 +3127,22 @@ mod tests {
             "guard precondition: contract must not be in use",
         );
         let expected_generation = op_manager.ring.state_generation(&key);
+
+        // A delegate's PUT that is still being published reads the state from the
+        // store, so an earlier eviction must not delete it (#6409).
+        let publishing = op_manager.delegate_puts.hold_for_test(
+            *key.id(),
+            &DelegateKey::new([1; 32], CodeHash::new([1; 32])),
+        );
+        pool.remove_contract(&key, expected_generation)
+            .await
+            .expect("skipped");
+        assert_eq!(
+            pool.shared_state_store.get(&key).await.expect("kept"),
+            state,
+            "state deleted while a delegate's PUT was being published",
+        );
+        drop(publishing);
 
         // --- Evict via the real RuntimePool::remove_contract path ---------
         let before = GlobalTestMetrics::neighbor_hosting_retractions();
