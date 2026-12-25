@@ -470,6 +470,27 @@ impl ContractExecutor for Executor<Runtime> {
 }
 
 impl Executor<Runtime> {
+    /// Remove a RETIRED contract instance from the local stores: state, params,
+    /// hosting metadata, the instance→code index row, and the WASM blob when no
+    /// other instance shares the code hash.
+    ///
+    /// A grow-set contract has no delete operation, so an embedding app that
+    /// rotates a contract version (new code hash → new instance id) purges the
+    /// old instance locally with this. Returns `Ok(false)` when the instance is
+    /// not hosted here (already gone / never seen), so it is idempotent across
+    /// restarts.
+    pub async fn remove_retired_contract(&mut self, instance_id: &str) -> Result<bool, String> {
+        use freenet_stdlib::prelude::ContractInstanceId;
+        let id: ContractInstanceId = instance_id.parse().map_err(|e| format!("{e}"))?;
+        let Some(key) = self.bridged_lookup_key(&id) else {
+            return Ok(false);
+        };
+        match self.reclaim_contract_storage(&key).await {
+            Ok(_) => Ok(true),
+            Err(error) => Err(format!("{error}")),
+        }
+    }
+
     /// Create an Executor for local-only mode (no network operations).
     /// Use this from the binary for local mode execution.
     ///

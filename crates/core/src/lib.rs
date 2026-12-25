@@ -199,6 +199,21 @@ pub mod local_node {
             .map_err(|error| format!("{error}"))
     }
 
+    /// Remove a retired contract instance from a local-mode executor's stores
+    /// (state, params, hosting metadata, index row, and its WASM blob when no
+    /// other instance shares the code hash). Returns `Ok(false)` when the
+    /// instance is not hosted (idempotent).
+    ///
+    /// Used by embedding apps after a contract-version rotation: a grow-set
+    /// contract cannot delete state, so the retired instance is purged from
+    /// the local node store instead of being left behind.
+    pub async fn remove_retired_contract(
+        executor: &mut Executor,
+        instance_id: &str,
+    ) -> Result<bool, String> {
+        executor.remove_retired_contract(instance_id).await
+    }
+
     /// Whether this executor already holds a state for the contract instance
     /// whose base58 id is `instance_id` (the string a client pins).
     ///
