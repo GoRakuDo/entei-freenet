@@ -4331,7 +4331,7 @@ fn max_connections_long_help() -> String {
     )
 }
 
-#[derive(clap::Parser, Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(clap::Parser, Default, Clone, Serialize, Deserialize)]
 pub struct NetworkArgs {
     /// Address to bind to for the network event listener, default is :: (dual-stack)
     #[arg(
