@@ -858,13 +858,18 @@ impl WebSocketProxy {
         let ws_request = WebSocketRequest(proxy_request_sender);
 
         // Each version route gets its own Extension<ApiVersion> via a nested router,
-        // eliminating the need for per-version wrapper functions.
+        // eliminating the need for per-version wrapper functions. The same
+        // routes carry the local-token gate: when the embedding app started
+        // the node with a token, a client-API upgrade without the matching
+        // `nodeToken` is refused with 403 before it reaches the node.
         let v1_route = Router::new()
             .route("/v1/contract/command", get(websocket_commands))
-            .layer(Extension(ApiVersion::V1));
+            .layer(Extension(ApiVersion::V1))
+            .layer(axum::middleware::from_fn(require_node_token));
         let v2_route = Router::new()
             .route("/v2/contract/command", get(websocket_commands))
-            .layer(Extension(ApiVersion::V2));
+            .layer(Extension(ApiVersion::V2))
+            .layer(axum::middleware::from_fn(require_node_token));
 
         let router = server_routing
             .merge(v1_route)
@@ -1097,6 +1102,57 @@ impl headers::Header for EncodingProtocolExt {
         };
         values.extend([header]);
     }
+}
+
+/// Query parameter carrying the embedding app's local client-API token.
+/// Only present when the node was started with one (see
+/// [`crate::server::serve_client_api_with_listener_and_token`]).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeTokenQuery {
+    node_token: Option<Zeroizing<String>>,
+}
+
+/// Middleware for the client-API routes: when the node was started with a
+/// local token (embedding app), only a connection presenting the matching
+/// `nodeToken` query parameter passes. Refused with 403 before the upgrade, so
+/// nothing reaches the node. The token is compared only; it is never logged.
+async fn require_node_token(
+    node_auth: Option<Extension<crate::server::NodeAuthToken>>,
+    Query(node_token): Query<NodeTokenQuery>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some(Extension(expected)) = node_auth {
+        let presented = node_token
+            .node_token
+            .as_deref()
+            .map(String::as_str)
+            .unwrap_or("");
+        if presented.is_empty()
+            || !node_token_matches(presented.as_bytes(), expected.0.as_bytes())
+        {
+            tracing::warn!("Refused a client-API connection without the node's local auth token");
+            return (
+                StatusCode::FORBIDDEN,
+                "this node requires the local client token (nodeToken) on the client API",
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Constant-time byte comparison for the local client-API token.
+fn node_token_matches(presented: &[u8], expected: &[u8]) -> bool {
+    if presented.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in presented.iter().zip(expected) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 #[derive(Deserialize)]
@@ -3802,6 +3858,63 @@ mod tests {
         // A node that is not hosted serves a tokenless connection as before.
         let local = serve(false).await;
         assert_eq!(upgrade(local, "", false).await, Ok(101));
+    }
+
+    /// A node started with a local client-API token serves only connections
+    /// that present the matching `nodeToken` query parameter; every other
+    /// client-API upgrade is refused with 403 before it reaches the node.
+    #[tokio::test]
+    async fn a_node_with_a_local_auth_token_refuses_client_api_connections_without_it() {
+        use axum::{Extension, Router};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let (_proxy, router) = WebSocketProxy::create_router_with_origin_contracts(
+            Router::new(),
+            crate::server::client_api::OriginContractMap::default(),
+        );
+        let app = router
+            .layer(Extension(crate::server::HostedMode(false)))
+            .layer(Extension(crate::server::AllowedHosts::default()))
+            .layer(Extension(crate::server::AllowedSourceCidrs::default()))
+            .layer(Extension(crate::server::NodeAuthToken(
+                std::sync::Arc::from("test-node-token"),
+            )));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            drop(
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .await,
+            );
+        });
+
+        async fn upgrade(addr: std::net::SocketAddr, query: &str) -> Result<u16, u16> {
+            let request = format!("ws://{addr}/v1/contract/command{query}")
+                .into_client_request()
+                .unwrap();
+            match tokio_tungstenite::connect_async(request).await {
+                Ok((_socket, response)) => Ok(response.status().as_u16()),
+                Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                    Err(response.status().as_u16())
+                }
+                Err(other) => panic!("unexpected upgrade error: {other}"),
+            }
+        }
+
+        assert_eq!(upgrade(addr, "").await, Err(403), "no token is refused");
+        assert_eq!(
+            upgrade(addr, "?nodeToken=wrong").await,
+            Err(403),
+            "a wrong token is refused"
+        );
+        assert_eq!(
+            upgrade(addr, "?nodeToken=test-node-token").await,
+            Ok(101),
+            "the matching token is served"
+        );
     }
 
     /// The hosted active-user cap (#5773) at the WebSocket boundary, through

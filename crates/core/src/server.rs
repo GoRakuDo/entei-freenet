@@ -457,7 +457,7 @@ fn is_ipv6_ula(addr: &std::net::Ipv6Addr) -> bool {
 // `origin_contract` (and now its `connection_scope`) straight through instead.
 
 pub async fn serve_client_api(config: WebsocketApiConfig) -> std::io::Result<[BoxedClient; 2]> {
-    let (gw, ws_proxy) = serve_client_api_in_impl(config, None).await?;
+    let (gw, ws_proxy) = serve_client_api_in_impl(config, None, None).await?;
     Ok([Box::new(gw), Box::new(ws_proxy)])
 }
 
@@ -467,7 +467,23 @@ pub async fn serve_client_api_with_listener(
     config: WebsocketApiConfig,
     listener: std::net::TcpListener,
 ) -> std::io::Result<[BoxedClient; 2]> {
-    let (gw, ws_proxy) = serve_client_api_in_impl(config, Some(listener)).await?;
+    let (gw, ws_proxy) = serve_client_api_in_impl(config, Some(listener), None).await?;
+    Ok([Box::new(gw), Box::new(ws_proxy)])
+}
+
+/// Like [`serve_client_api_with_listener`] but requires every client-API
+/// WebSocket upgrade to present `?nodeToken=<token>` and refuses any other
+/// with `403`. An embedding app that owns the node in-process generates one
+/// random token per run and passes it here, so other local processes cannot
+/// drive the fully privileged client API. The token is compared only; it is
+/// never logged or persisted.
+pub async fn serve_client_api_with_listener_and_token(
+    config: WebsocketApiConfig,
+    listener: std::net::TcpListener,
+    token: String,
+) -> std::io::Result<[BoxedClient; 2]> {
+    let (gw, ws_proxy) =
+        serve_client_api_in_impl(config, Some(listener), Some(token)).await?;
     Ok([Box::new(gw), Box::new(ws_proxy)])
 }
 
@@ -479,7 +495,7 @@ pub async fn serve_client_api_with_listener_and_contracts(
     config: WebsocketApiConfig,
     listener: std::net::TcpListener,
 ) -> std::io::Result<([BoxedClient; 2], OriginContractMap)> {
-    let (gw, ws_proxy) = serve_client_api_in_impl(config, Some(listener)).await?;
+    let (gw, ws_proxy) = serve_client_api_in_impl(config, Some(listener), None).await?;
     let origin_contracts = gw.origin_contracts.clone();
     Ok(([Box::new(gw), Box::new(ws_proxy)], origin_contracts))
 }
@@ -492,7 +508,7 @@ pub async fn serve_client_api_for_test(
     client_api::HttpClientApi,
     crate::client_events::websocket::WebSocketProxy,
 )> {
-    serve_client_api_in_impl(config, None).await
+    serve_client_api_in_impl(config, None, None).await
 }
 
 /// [`serve_client_api_in_impl`] on a pre-bound listener, returning the concrete
@@ -502,20 +518,20 @@ pub(crate) async fn serve_client_api_with_listener_for_unit_test(
     config: WebsocketApiConfig,
     listener: std::net::TcpListener,
 ) -> std::io::Result<(HttpClientApi, WebSocketProxy)> {
-    serve_client_api_in_impl(config, Some(listener)).await
+    serve_client_api_in_impl(config, Some(listener), None).await
 }
 
 pub(crate) async fn serve_client_api_in(
     config: WebsocketApiConfig,
 ) -> std::io::Result<(HttpClientApi, WebSocketProxy)> {
-    serve_client_api_in_impl(config, None).await
+    serve_client_api_in_impl(config, None, None).await
 }
 
 pub(crate) async fn serve_client_api_in_with_listener(
     config: WebsocketApiConfig,
     listener: std::net::TcpListener,
 ) -> std::io::Result<(HttpClientApi, WebSocketProxy)> {
-    serve_client_api_in_impl(config, Some(listener)).await
+    serve_client_api_in_impl(config, Some(listener), None).await
 }
 
 /// Hostnames and IPs accepted in the HTTP `Host` header.
@@ -585,6 +601,11 @@ impl From<HashSet<String>> for AllowedHosts {
 /// to `false`; only `--hosted-mode` / `hosted-mode = true` turns it on.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct HostedMode(pub bool);
+
+/// Required local client-API token (`?nodeToken=`) installed only when the
+/// embedding app passes one to [`serve_client_api_with_listener_and_token`].
+#[derive(Clone)]
+pub(crate) struct NodeAuthToken(pub(crate) std::sync::Arc<str>);
 
 /// The node's secrets dir, injected as an axum `Extension` so the WS hook can
 /// stamp per-user last-activity markers (#4561, P5 of #4381, inactive-user
@@ -811,6 +832,7 @@ impl HostAllowlistBuilder {
 async fn serve_client_api_in_impl(
     config: WebsocketApiConfig,
     pre_bound: Option<std::net::TcpListener>,
+    node_auth_token: Option<String>,
 ) -> std::io::Result<(HttpClientApi, WebSocketProxy)> {
     let ws_socket = (config.address, config.port).into();
 
@@ -928,6 +950,12 @@ async fn serve_client_api_in_impl(
     // closed on revocation. The gw router has it already; this outer layer
     // covers the WebSocket routes merged on top of it.
     let ws_router = ws_router.layer(Extension(gw.app_grants()));
+    let ws_router = match node_auth_token {
+        Some(token) if !token.is_empty() => {
+            ws_router.layer(Extension(NodeAuthToken(std::sync::Arc::from(token))))
+        }
+        _ => ws_router,
+    };
 
     let router = ws_router
         .layer(Extension(hosted_mode))
